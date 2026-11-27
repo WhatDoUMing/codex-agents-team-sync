@@ -14,8 +14,8 @@ import time
 import sync
 from aams_orders import PENDING
 from aams_project_loop import (
-    ASSIGNMENT_STAGES, DELEGATION_SCOPES, DEPARTMENT_DELEGATION, EMPLOYEE_DELEGATION,
-    PROJECT_DELEGATION, ProjectLoop, delegation_evidence, instant,
+    DELEGATION_SCOPES, DEPARTMENT_DELEGATION, EMPLOYEE_DELEGATION,
+    PROJECT_DELEGATION, ProjectLoop, assignment_stage, delegation_evidence, instant,
 )
 from cas_loop_flow import Conflict
 from loop_control import NotSent, Rejected
@@ -53,7 +53,8 @@ ADDITIONS = {
     "aams_departments": {"delegation_only": "INTEGER NOT NULL DEFAULT 0"},
     "aams_staff": {"proof_kind": "TEXT"},
     "aams_changes": {"parent_id": "TEXT", "assigned_run_id": "INTEGER", "predecessor_id": "TEXT", "context": "TEXT"},
-    "aams_dispatch": {"session": "TEXT", "rules_version": "INTEGER", "decision_session": "TEXT", "proof": "TEXT"},
+    "aams_dispatch": {"session": "TEXT", "rules_version": "INTEGER", "decision_session": "TEXT", "proof": "TEXT",
+                      "assignment_retry": "TEXT"},
 }
 PROOF_KINDS = ("result", "pr", "review")
 PR = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/[1-9]\d*")
@@ -385,6 +386,48 @@ class ProjectBoard:
         self.wake.set()
         return {"id":id}
 
+    def retry_assignment(self, id, project, root_id, agent, expected_version, after_run):
+        id, project, root_id, agent = map(sync.identifier, (id, project, root_id, agent))
+        if type(expected_version) is not int or expected_version < 1 or type(after_run) is not int or after_run < 1:
+            raise ValueError("需要实际委托版号和原正式轮次")
+        with sync.connect(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            change = required(db, "SELECT * FROM aams_changes WHERE id=? AND project=?", (id, project), "本项目工单不存在")
+            root = self._root(db, change)
+            if (change["scope"] not in (PROJECT_DELEGATION, DEPARTMENT_DELEGATION) or root["id"] != root_id or
+                    change["version"] != expected_version or root["version"] != expected_version or
+                    not self._latest(db, change) or self._paused(db, change)):
+                raise Conflict("仅可重交同一项目、父件和未暂停的当前分派版本")
+            if change["scope"] == PROJECT_DELEGATION:
+                stage = "assign-department"
+                route = db.execute("SELECT manager,manager_type,manager_rule FROM aams_projects WHERE id=?", (project,)).fetchone()
+            else:
+                stage = "assign-staff"
+                route = db.execute("SELECT lead,scope_type,scope_rule FROM aams_departments "
+                                   "WHERE project=? AND id=? AND delegation_only=1", (project, change["department"])).fetchone()
+            original = db.execute("SELECT * FROM aams_dispatch WHERE change_id=? AND stage=? AND agent=? AND run_id=?",
+                                  (id, stage, agent, after_run)).fetchone()
+            if (not original or original["state"] != "unverified" or original["decision_run_id"] is not None or not route or
+                    tuple(route) != (agent, original["event_type"], original["rule"])):
+                raise Conflict("需要原岗位的未核实分派轮次和当前正式绑定")
+            retry_stage = f"retry-{stage}-{after_run}"
+            response = {"id": id, "version": expected_version, "stage": retry_stage, "after_run": after_run}
+            if db.execute("SELECT 1 FROM aams_dispatch WHERE change_id=? AND stage=? AND agent=?",
+                          (id, retry_stage, agent)).fetchone():
+                return response
+            if db.execute("SELECT 1 FROM aams_changes WHERE parent_id=?", (id,)).fetchone():
+                raise Conflict("已有后续分派，不能重新决定此版本")
+            if self.loop is None:
+                raise Conflict("本地正式 Loop 未连接")
+            proof = self.loop.assignment_retry_context({**dict(change), **dict(original), "previous_proof": None})
+            unique = compact([root_id, id, expected_version, after_run, agent, original["token"]])
+            token = "aams2-" + hashlib.sha256(("assignment-retry/" + unique).encode()).hexdigest()[:32]
+            db.execute("""INSERT INTO aams_dispatch(token,change_id,stage,agent,bound_task,event_type,rule,assignment_retry)
+                          VALUES(?,?,?,?,?,?,?,?)""", (token, id, retry_stage, agent, original["bound_task"],
+                                                        original["event_type"], original["rule"], compact(proof)))
+        self.wake.set()
+        return response
+
     def _new_child(self, db, row, values, scope, department, assignee, instruction, roster, stage, route,
                    predecessor=None, proof_kind=None):
         child_id = "delegation-" + secrets.token_hex(16)
@@ -406,7 +449,7 @@ class ProjectBoard:
 
     def _dispatch_children(self, db, row, values):
         roster = json.loads(row["roster"])
-        if row["stage"] == "assign-department":
+        if assignment_stage(row["stage"]) == "assign-department":
             chosen = next(item for item in roster if item["department"] == values["evidence"])
             department = chosen["department"]
             lead = required(db, """SELECT s.agent,s.task_id,d.scope_type,d.scope_rule FROM aams_departments d
@@ -497,6 +540,9 @@ class ProjectBoard:
             if values.get("state") not in ("scoped", "assigned", "reported") or not self._latest(db,row):
                 return
             if values["state"] == "assigned":
+                if row["assignment_retry"] and db.execute("SELECT 1 FROM aams_changes WHERE parent_id=?",
+                                                          (row["change_id"],)).fetchone():
+                    raise Conflict("重交期间已有后续分派")
                 self._dispatch_children(db, row, values)
                 self.wake.set()
                 return
@@ -733,11 +779,15 @@ class ProjectBoard:
         change["deliveries"]=[]
         for result in db.execute("""SELECT stage,agent,bound_task,state,event_id,run_id,decision_run_id,session,
                rules_version,decision_session,claimed_at,applied_at,finished_at,result,evidence,note,model,effort,
-               model_source,proof FROM aams_dispatch WHERE change_id=? ORDER BY rowid""",(row["id"],)):
+               model_source,proof,assignment_retry FROM aams_dispatch WHERE change_id=? ORDER BY rowid""",(row["id"],)):
             leg=dict(result)
+            retry = leg.pop("assignment_retry")
+            if retry:
+                original = json.loads(retry)
+                leg["retry_from"] = {key: original[key] for key in ("run_id", "event_id", "session", "original_final_sha256")}
             leg["targets"]=json.loads(leg["evidence"]) if leg["state"]=="scoped" else []
             leg["proof"]=json.loads(leg["proof"]) if leg["proof"] else None
-            leg["evidence_available"]=leg["stage"] not in ("scope", *ASSIGNMENT_STAGES) and self._evidence_available(
+            leg["evidence_available"]=leg["stage"] != "scope" and not assignment_stage(leg["stage"]) and self._evidence_available(
                 row["id"],leg["evidence"],leg["bound_task"],row["scope"]==EMPLOYEE_DELEGATION,
                 (leg["proof"] or {}).get("record_sha256"))
             change["deliveries"].append(leg)

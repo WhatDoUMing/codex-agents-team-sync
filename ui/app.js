@@ -820,6 +820,7 @@ function renderDelegation(project, delegation, open) {
     for (const [label, value] of [
       ["事件", delivery.event_id], ["会话", delivery.session], ["续办会话", delivery.decision_session],
       ["规则版本", delivery.rules_version], ["接收时间", delivery.claimed_at],
+      ["原分派轮次", delivery.retry_from?.run_id], ["原分派会话", delivery.retry_from?.session],
       ["回执", delivery.result], ["备注", delivery.note], ["候选", delivery.proof?.candidate], ["提交", delivery.proof?.commit],
     ]) if (value) appendFact(proof, label, String(value));
     receipt.append(proof);
@@ -835,6 +836,11 @@ function renderDelegation(project, delegation, open) {
     if (delegation.current && delegation.proof_kind && delivery === delegation.deliveries.at(-1) &&
         ["applied", "blocked"].includes(delivery.state) && delivery.run_id && project.can_delegate) {
       receipt.append(workspaceButton("续收同版结果", () => editWorkspaceContinuation(delegation, delivery)));
+    }
+    if (delegation.current && project.can_delegate && !project.delegations_paused && !department?.paused &&
+        !delegation.children.length && delivery === delegation.deliveries.at(-1) && delivery.state === "unverified" &&
+        ["assign-department", "assign-staff"].includes(delivery.stage) && delivery.run_id && delivery.session) {
+      receipt.append(workspaceButton("请原岗位重新提交分派", () => editWorkspaceAssignmentRetry(project, delegation, delivery)));
     }
     details.append(receipt);
   }
@@ -1360,6 +1366,18 @@ function editWorkspaceContinuation(change, delivery) {
     context: "核对第 " + delivery.run_id + " 轮已生成的结果。",
     submitText: "确认续收",
     send: () => request("/api/aams/changes/continue", {id: change.id, agent: delivery.agent, after_run: delivery.run_id}),
+    done: () => { void refreshWorkspaceProject(true); },
+  });
+}
+
+function editWorkspaceAssignmentRetry(project, change, delivery) {
+  showWorkspaceDialog("请原岗位重新提交分派", {
+    context: delivery.agent + " · 原轮次 #" + delivery.run_id + " · v" + change.version,
+    submitText: "确认请原岗位重交",
+    send: () => request("/api/aams/changes/retry-assignment", {
+      id: change.id, project: project.id, root_id: change.parent_id || change.id, agent: delivery.agent,
+      expected_version: change.version, after_run: delivery.run_id,
+    }),
     done: () => { void refreshWorkspaceProject(true); },
   });
 }

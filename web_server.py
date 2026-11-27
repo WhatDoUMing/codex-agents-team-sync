@@ -315,10 +315,11 @@ class Handler(BaseHTTPRequestHandler):
                      "/api/aams/employees":registry.employee,"/api/aams/changes":registry.issue,
                      "/api/aams/delegations":registry.issue_delegation,"/api/aams/delegations/pause":registry.pause_delegations,
                      "/api/aams/changes/continue":registry.continue_change,"/api/aams/departments/pause":registry.pause,
+                     "/api/aams/changes/retry-assignment":registry.retry_assignment,
                      "/api/aams/roster/import":registry.configure,"/api/aams/reviews":registry.review}
             if self.path in actions:
                 try:
-                    if self.path in ("/api/aams/changes","/api/aams/changes/continue","/api/aams/departments/pause",
+                    if self.path in ("/api/aams/changes","/api/aams/changes/continue","/api/aams/changes/retry-assignment","/api/aams/departments/pause",
                                      "/api/aams/delegations","/api/aams/delegations/pause") and registry.loop is None:
                         self._reply(403,{"error":"当前入口仅观察，请使用本机操作看板"})
                         return

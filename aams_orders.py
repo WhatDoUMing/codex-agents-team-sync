@@ -124,7 +124,7 @@ class LocalLoop:
         _, rule, _ = self.route(row)
         return number, result.get("routed") == [rule] and not result.get("paused")
 
-    def observe(self, row):
+    def observe(self, row, *, include_summary=False):
         # The official source endpoint needs the numeric ID returned by POST. The ledger can also
         # recover the exact external key after a lost HTTP reply without ever reposting the event.
         path = (self.home / "hub.db").resolve()
@@ -212,6 +212,8 @@ class LocalLoop:
                                 except Conflict:
                                     observed.update(state="unverified",result="决策续办轮次缺少同版有效回执")
                 else:
+                    if include_summary:
+                        observed["formal_summary"] = run.get("summary")
                     try:
                         status, result, evidence = self.receipt(row, run.get("summary"))
                         observed.update(state=status, result=result, evidence=evidence)
