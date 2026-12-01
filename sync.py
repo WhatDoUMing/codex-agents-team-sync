@@ -100,7 +100,8 @@ def initialize(path):
         # Additive migration from the initial CLI; never drop or rewrite user rows.
         additions = {
             "workers": {"project": "TEXT NOT NULL DEFAULT 'default'", "last_polled": "REAL", "is_demo": "INTEGER NOT NULL DEFAULT 0"},
-            "commands": {"project": "TEXT NOT NULL DEFAULT 'default'", "claimant": "TEXT", "claim_token": "TEXT", "claimed": "REAL", "completed": "REAL"},
+            "commands": {"project": "TEXT NOT NULL DEFAULT 'default'", "claimant": "TEXT", "claim_token": "TEXT", "claimed": "REAL", "completed": "REAL",
+                         "task_id": "TEXT", "task_version": "INTEGER", "task_action": "TEXT"},
         }
         for table, columns in additions.items():
             existing = {r[1] for r in db.execute("PRAGMA table_info(" + table + ")")}
@@ -111,6 +112,7 @@ def initialize(path):
             id TEXT PRIMARY KEY, project TEXT NOT NULL, label TEXT NOT NULL,
             adapter TEXT NOT NULL, path TEXT NOT NULL)""")
         db.execute("CREATE INDEX IF NOT EXISTS commands_worker_state ON commands(project,worker,generation,state)")
+        db.execute("CREATE INDEX IF NOT EXISTS commands_worker_task ON commands(project,worker,generation,task_id,task_version)")
         db.execute("PRAGMA application_id=" + str(APP_ID))
         db.execute("PRAGMA user_version=1")
 
@@ -187,6 +189,15 @@ def workers(path, now=None, project=None):
     with connect(path, True) as db:
         where, params = (" WHERE project=?", (project,)) if project else ("", ())
         rows = [dict(r) for r in db.execute("SELECT * FROM workers" + where + " ORDER BY project,team,id", params)]
+        if "task_id" in {row[1] for row in db.execute("PRAGMA table_info(commands)")}:
+            for row in rows:
+                binding = (row["project"], row["id"], row["generation"])
+                latest = _worker_task(db, binding)
+                current = _worker_task(db, binding, claimed=True)
+                if latest:
+                    row["task_assignment"] = dict(latest)
+                if current:
+                    row["current_task"] = dict(current)
     for row in rows:
         row.pop("generation", None)
         row["reported_status"] = row.pop("status")
@@ -208,7 +219,58 @@ def _public_command(row):
     row = dict(row)
     row.pop("claim_token", None)
     row.pop("generation", None)
+    if row.get("task_id") is None:
+        for key in ("task_id", "task_version", "task_action"):
+            row.pop(key, None)
     return row
+
+
+def _command_target(db, worker, project):
+    target = _target(db, worker, project=project)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='codex_sessions'").fetchone():
+        if db.execute("SELECT 1 FROM codex_sessions WHERE worker=?", (worker,)).fetchone():
+            raise ValueError("owned Codex worker requires the dedicated live bridge endpoint")
+    return target
+
+
+def _worker_task(db, binding, claimed=False):
+    event = " AND state IN ('acknowledged','completed') AND claimed IS NOT NULL" if claimed else ""
+    order = "claimed" if claimed else "created"
+    return db.execute("""SELECT id AS command_id,task_id AS id,task_version AS version,state FROM commands
+                        WHERE project=? AND worker=? AND generation=? AND task_id IS NOT NULL""" + event +
+                      f" ORDER BY {order} DESC,rowid DESC LIMIT 1", binding).fetchone()
+
+
+def queue_task(db, worker, text, command_id, project, department, registered_task, task_id, expected_version, action):
+    target = _command_target(db, worker, project)
+    binding = (project, worker, target["generation"])
+    version = expected_version + 1
+    prior = db.execute("SELECT * FROM commands WHERE id=?", (command_id,)).fetchone()
+    if prior:
+        if tuple(prior[key] for key in ("project", "worker", "generation", "text", "task_id", "task_version", "task_action")) != (
+                *binding, text, task_id, version, action):
+            raise ValueError("idempotency key conflict")
+        return _public_command(prior)
+    now = time.time()
+    if (target["is_demo"] or not target["cooperative"] or not _fresh_active(target, now)
+            or target["last_polled"] is None or not -5 <= now - target["last_polled"] <= STALE_AFTER):
+        raise ValueError("等待员工本人最新心跳和收件箱轮询")
+    teams = db.execute("SELECT COUNT(*) FROM aams_staff WHERE project=? AND agent=?", (project, worker)).fetchone()[0]
+    if teams > 1 and target["team"] != department:
+        raise ValueError("员工收件箱与本部门不符")
+    if action == "correct":
+        latest = _worker_task(db, binding)
+        current = (latest["id"], latest["version"]) if latest else (registered_task, 0)
+        if current != (task_id, expected_version):
+            raise ValueError("员工当前任务或版号已变化，请刷新后核对")
+    elif expected_version or db.execute("""SELECT 1 FROM commands WHERE project=? AND worker=? AND generation=?
+                                          AND task_id=?""", (*binding, task_id)).fetchone():
+        raise ValueError("新任务需要未使用的任务编号和预期版号 0")
+    db.execute("""UPDATE commands SET state='superseded' WHERE project=? AND worker=? AND generation=?
+                  AND task_id=? AND state='queued'""", (*binding, task_id))
+    db.execute("""INSERT INTO commands (id,project,worker,generation,text,state,created,task_id,task_version,task_action)
+                  VALUES(?,?,?,?,?,'queued',?,?,?,?)""", (command_id, *binding, text, now, task_id, version, action))
+    return _public_command(db.execute("SELECT * FROM commands WHERE id=?", (command_id,)).fetchone())
 
 
 def queue(path, worker, text, command_id=None, project="default"):
@@ -216,13 +278,10 @@ def queue(path, worker, text, command_id=None, project="default"):
     command_id = identifier(command_id or uuid.uuid4().hex)
     with connect(path) as db:
         db.execute("BEGIN IMMEDIATE")
-        target = _target(db, worker, project=project)
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='codex_sessions'").fetchone():
-            if db.execute("SELECT 1 FROM codex_sessions WHERE worker=?", (worker,)).fetchone():
-                raise ValueError("owned Codex worker requires the dedicated live bridge endpoint")
+        target = _command_target(db, worker, project)
         old = db.execute("SELECT * FROM commands WHERE id=?", (command_id,)).fetchone()
         if old:
-            if (old["worker"], old["project"], old["generation"], old["text"]) != (worker, project, target["generation"], text):
+            if dict(old).get("task_id") is not None or (old["worker"], old["project"], old["generation"], old["text"]) != (worker, project, target["generation"], text):
                 raise ValueError("idempotency key conflict")
             result = _public_command(old)
             result["note"] = "existing command returned; not queued a second time"

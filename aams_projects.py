@@ -12,10 +12,10 @@ from threading import Event, Lock, Thread
 import time
 
 import sync
-from aams_orders import PENDING
+from aams_orders import EVENT_BINDING_CONFLICT, PENDING
 from aams_project_loop import (
-    ASSIGNMENT_STAGES, DELEGATION_SCOPES, DEPARTMENT_DELEGATION, EMPLOYEE_DELEGATION,
-    PROJECT_DELEGATION, ProjectLoop, delegation_evidence, instant,
+    DELEGATION_SCOPES, DEPARTMENT_DELEGATION, EMPLOYEE_DELEGATION,
+    PROJECT_DELEGATION, ProjectLoop, assignment_stage, delegation_evidence, instant,
 )
 from cas_loop_flow import Conflict
 from loop_control import NotSent, Rejected
@@ -52,12 +52,21 @@ ADDITIONS = {
                       "delegations_paused": "INTEGER NOT NULL DEFAULT 0"},
     "aams_departments": {"delegation_only": "INTEGER NOT NULL DEFAULT 0"},
     "aams_staff": {"proof_kind": "TEXT"},
-    "aams_changes": {"parent_id": "TEXT", "assigned_run_id": "INTEGER", "predecessor_id": "TEXT", "context": "TEXT"},
-    "aams_dispatch": {"session": "TEXT", "rules_version": "INTEGER", "decision_session": "TEXT", "proof": "TEXT"},
+    "aams_changes": {"parent_id": "TEXT", "assigned_run_id": "INTEGER", "predecessor_id": "TEXT", "context": "TEXT",
+                     "revises_id": "TEXT"},
+    "aams_dispatch": {"session": "TEXT", "rules_version": "INTEGER", "decision_session": "TEXT", "proof": "TEXT",
+                      "assignment_retry": "TEXT", "prerequisite_token": "TEXT",
+                      "legacy_task_event": "INTEGER NOT NULL DEFAULT 0"},
 }
 PROOF_KINDS = ("result", "pr", "review")
 PR = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/[1-9]\d*")
 SHA = re.compile("[a-fA-F0-9]{7,64}")
+TASK_EVENT_BINDING = """SELECT d.token,d.event_id,d.run_id,d.stage,d.agent,d.bound_task,d.event_type,d.rule,
+    c.id,c.project,c.department,c.target,c.task_id,c.version,c.instruction,c.acceptance,c.roster,
+    c.parent_id,c.assigned_run_id,c.predecessor_id,c.context
+    FROM aams_dispatch d JOIN aams_changes c ON c.id=d.change_id
+    JOIN aams_changes root ON root.id=json_extract(c.context,'$.root_id')
+    WHERE c.scope=? AND d.event_id IS NOT NULL """
 
 
 def required(db, sql, args, message):
@@ -80,13 +89,46 @@ def bound_route(event_type,rule):
 
 
 class ProjectBoard:
-    def __init__(self,path,loop=None,evidence_root=None,delegation_evidence_root=None):
-        self.path,self.loop=Path(path),loop
+    def __init__(self,path,loop=None,evidence_root=None,delegation_evidence_root=None,*,task_evidence_root=None,
+                 task_evidence_paths=None,history_db=None,history_project=None,history_evidence_root=None,
+                 legacy_event_db=None,readonly=False):
+        self.path,self.loop=Path(path).resolve(),loop
         self.evidence_root=Path(evidence_root).resolve() if evidence_root else None
         self.delegation_evidence_root=Path(delegation_evidence_root).resolve() if delegation_evidence_root else self.evidence_root
+        self.task_evidence_root=Path(task_evidence_root).resolve() if task_evidence_root else None
+        self.task_evidence_paths={}
+        if task_evidence_paths is not None and not isinstance(task_evidence_paths, dict):
+            raise ValueError("任务实录映射需要按项目和任务分组")
+        for project, tasks in (task_evidence_paths or {}).items():
+            if not isinstance(tasks, dict):
+                raise ValueError("任务实录映射需要按项目和任务分组")
+            for task_id, value in tasks.items():
+                path_value = Path(value)
+                if not path_value.is_absolute():
+                    raise ValueError("项目委托的实录映射需要绝对路径")
+                binding = (sync.identifier(project), sync.identifier(task_id))
+                self.task_evidence_paths[binding] = path_value.resolve()
+        if len(set(self.task_evidence_paths.values())) != len(self.task_evidence_paths):
+            raise ValueError("不同项目任务不能共用同一实录目录")
+        self.history = None
+        self.history_project = None
         self.wake,self.stop=Event(),Event()
         self.lock,self.thread=Lock(),None
         self.presence,self.presence_at={},0
+        if readonly:
+            return
+        history_args = (history_db, history_project, history_evidence_root)
+        if any(history_args):
+            if not all(history_args) or Path(history_db).resolve() == self.path:
+                raise ValueError("需要另一个已存在的只读历史库、项目和实录目录")
+            self.history_project = sync.identifier(history_project)
+            self.history = ProjectBoard(history_db, evidence_root=history_evidence_root, readonly=True)
+            if self.path.samefile(self.history.path):
+                raise ValueError("历史库不能与主库共用同一个文件")
+            if not self.task_evidence_root:
+                self.task_evidence_root = (self.path.parent / "task-evidence").resolve()
+            with sync.connect(self.history.path,readonly=True) as db:
+                required(db, "SELECT id FROM aams_projects WHERE id=?", (self.history_project,), "历史项目未登记")
         with sync.connect(self.path) as db:
             db.executescript(SCHEMA)
             db.execute("BEGIN IMMEDIATE")
@@ -96,6 +138,35 @@ class ProjectBoard:
                     if name not in columns:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
             db.execute("CREATE INDEX IF NOT EXISTS idx_aams_changes_parent ON aams_changes(parent_id)")
+            for (project, task_id), path_value in self.task_evidence_paths.items():
+                self._check_task_root(db, project, task_id, path_value)
+                db.execute("""UPDATE aams_dispatch SET legacy_task_event=1 WHERE token IN (
+                    SELECT d.token FROM aams_dispatch d JOIN aams_changes c ON c.id=d.change_id
+                    JOIN aams_changes root ON root.id=json_extract(c.context,'$.root_id')
+                    WHERE c.scope=? AND root.project=? AND root.task_id=? AND json_type(root.context,'$.evidence_root') IS NULL
+                    AND (d.event_id IS NOT NULL OR (d.state IN ('sending','reconciling') AND d.retry_at IS NOT NULL)))""",
+                           (EMPLOYEE_DELEGATION, project, task_id))
+                db.execute("""UPDATE aams_changes SET context=json_set(context,'$.evidence_root',?)
+                              WHERE project=? AND scope=? AND task_id=?
+                              AND json_extract(context,'$.evidence_root') IS NULL""",
+                           (str(path_value), project, PROJECT_DELEGATION, task_id))
+            if legacy_event_db:
+                self._import_legacy_task_events(db, Path(legacy_event_db))
+
+    def _import_legacy_task_events(self, db, snapshot):
+        if self.path.samefile(snapshot):
+            raise ValueError("迁移前事件备份须与当前主库分开")
+        with sync.connect(snapshot,readonly=True) as saved:
+            saved.execute("BEGIN")
+            if saved.execute("PRAGMA application_id").fetchone()[0] != sync.APP_ID:
+                raise ValueError("迁移前事件备份需要 AAMS 主库格式")
+            old = {tuple(row) for row in saved.execute(TASK_EVENT_BINDING +
+                "AND json_type(root.context,'$.evidence_root') IS NULL", (EMPLOYEE_DELEGATION,))}
+        eligible = db.execute(TASK_EVENT_BINDING + """
+            AND d.legacy_task_event=0 AND json_type(root.context,'$.evidence_root')='text'
+            AND json_type(root.context,'$.task_evidence_bound') IS NULL""", (EMPLOYEE_DELEGATION,)).fetchall()
+        db.executemany("UPDATE aams_dispatch SET legacy_task_event=1 WHERE token=?",
+                       ((row["token"],) for row in eligible if tuple(row) in old))
 
     def start(self):
         if self.loop is not None:
@@ -119,7 +190,13 @@ class ProjectBoard:
 
     def projects(self):
         with sync.connect(self.path,readonly=True) as db:
-            return {"projects":[dict(r) for r in db.execute("SELECT id,name FROM aams_projects ORDER BY name,id")]}
+            projects=[dict(r) for r in db.execute("SELECT id,name FROM aams_projects ORDER BY name,id")]
+        if self.history and all(item["id"] != self.history_project for item in projects):
+            with sync.connect(self.history.path,readonly=True) as db:
+                item = required(db, "SELECT id,name FROM aams_projects WHERE id=?", (self.history_project,), "历史项目未登记")
+                projects.append(dict(item))
+                projects.sort(key=lambda x: (x["name"], x["id"]))
+        return {"projects": projects}
 
     def create_project(self,id,name):
         id,name=sync.identifier(id),sync.clean_text(name,100)
@@ -234,12 +311,37 @@ class ProjectBoard:
         self.wake.set()
         return {"paused":paused}
 
-    def _deliver(self,db,change,stage,agent,task,route,state="ready"):
-        token="aams2-"+secrets.token_hex(16)
-        db.execute("""INSERT INTO aams_dispatch(token,change_id,stage,agent,bound_task,event_type,rule,state)
-                    VALUES(?,?,?,?,?,?,?,?)""",(token,change,stage,agent,task,*route,state))
+    def issue_worker_task(self, request_id, project, department, agent, task_id, expected_version,
+                          instruction, acceptance, action):
+        request_id, project, department, agent, task_id = map(sync.identifier,
+            (request_id, project, department, agent, task_id))
+        if action not in ("assign", "correct") or type(expected_version) is not int or not 0 <= expected_version < 1_000_000:
+            raise ValueError("需要新任务或个人纠正及预期版号")
+        instruction, acceptance = sync.clean_text(instruction, 950), sync.clean_text(acceptance, 950)
+        text = instruction + "\n\n验收条件\n" + acceptance
+        with sync.connect(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            staff = required(db, """SELECT s.task_id,s.event_type,d.paused,d.delegation_only,p.delegations_paused
+                FROM aams_staff s JOIN aams_departments d ON d.project=s.project AND d.id=s.department
+                JOIN aams_projects p ON p.id=s.project WHERE s.project=? AND s.department=? AND s.agent=?""",
+                (project, department, agent), "该员工未登记在本部门")
+            routed = db.execute("""SELECT 1 FROM aams_staff s JOIN aams_departments d ON d.project=s.project AND d.id=s.department
+                                   WHERE s.project=? AND s.agent=? AND (s.event_type IS NOT NULL OR
+                                   (d.lead=s.agent AND d.scope_type IS NOT NULL))""", (project, agent)).fetchone()
+            if routed or staff["paused"] or staff["delegation_only"] or staff["delegations_paused"]:
+                raise Conflict("该岗位当前不可通过本人协作收件箱派发")
+            try:
+                return sync.queue_task(db, agent, text, request_id, project, department, staff["task_id"], task_id,
+                                       expected_version, action)
+            except ValueError as exc:
+                raise Conflict(str(exc)) from exc
 
-    def issue(self,request_id,project,department,scope,agent,task_id,expected_version,instruction,acceptance):
+    def _deliver(self,db,change,stage,agent,task,route,state="ready",prerequisite_token=None):
+        token="aams2-"+secrets.token_hex(16)
+        db.execute("""INSERT INTO aams_dispatch(token,change_id,stage,agent,bound_task,event_type,rule,state,prerequisite_token)
+                    VALUES(?,?,?,?,?,?,?,?,?)""",(token,change,stage,agent,task,*route,state,prerequisite_token))
+
+    def issue(self,request_id,project,department,scope,agent,task_id,expected_version,instruction,acceptance,change_id=None):
         request_id,project,department=map(sync.identifier,(request_id,project,department))
         if scope not in ("mainline","person") or type(expected_version) is not int or not 0<=expected_version<1_000_000:
             raise ValueError("需要实际范围和当前版号")
@@ -250,6 +352,11 @@ class ProjectBoard:
         lane="mainline" if scope=="mainline" else "person/"+agent+"/"+task_id
         instruction,acceptance=sync.clean_text(instruction,950),sync.clean_text(acceptance,950)
         version=expected_version+1
+        if change_id is not None:
+            if scope != "person":
+                raise ValueError("需要指定单名员工的当前委托")
+            return self._revise_employee_delegation(request_id, project, department, agent, task_id,
+                                                    version, instruction, acceptance, sync.identifier(change_id))
         values=(project,department,scope,lane,agent,task_id,version,instruction,acceptance)
         with sync.connect(self.path) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -284,6 +391,52 @@ class ProjectBoard:
         self.wake.set()
         return {"id":request_id,"version":version}
 
+    def _revise_employee_delegation(self, request_id, project, department, agent, task_id,
+                                    version, instruction, acceptance, change_id):
+        result = {"id": request_id, "version": version}
+        values = (project, department, EMPLOYEE_DELEGATION, agent, task_id, version, instruction, acceptance, change_id)
+        with sync.connect(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute("""SELECT project,department,scope,target,task_id,version,instruction,acceptance,revises_id
+                                  FROM aams_changes WHERE id=?""", (request_id,)).fetchone()
+            if prior:
+                if tuple(prior) != values:
+                    raise Conflict("同一请求已绑定另一项纠正")
+                return result
+            current = db.execute("""SELECT * FROM aams_changes WHERE id=? AND project=? AND department=?
+                                    AND scope=? AND target=? AND task_id=?""",
+                                 (change_id, project, department, EMPLOYEE_DELEGATION, agent, task_id)).fetchone()
+            if (not current or current["version"] != version - 1 or not self._latest(db, current)
+                    or self._paused(db, current)):
+                raise Conflict("仅可纠正本项目中未暂停的员工当前任务版本")
+            leg = required(db, """SELECT state,event_type,rule FROM aams_dispatch
+                                 WHERE change_id=? AND stage='apply' AND agent=? AND bound_task=?""",
+                           (change_id, agent, task_id), "该员工没有本任务的正式分派")
+            route = db.execute("""SELECT event_type,rule FROM aams_staff
+                                  WHERE project=? AND department=? AND agent=? AND task_id=?""",
+                               (project, department, agent, task_id)).fetchone()
+            if not route or tuple(route) != (leg["event_type"], leg["rule"]):
+                raise Conflict("员工当前路由与原分派不符")
+            context = {**json.loads(current["context"]), "corrects_change_id": change_id,
+                       "previous_instruction": current["instruction"]}
+            db.execute("""UPDATE aams_dispatch SET prerequisite_token=(SELECT token FROM aams_dispatch
+                          WHERE change_id=? AND state='reported' ORDER BY rowid DESC LIMIT 1)
+                          WHERE prerequisite_token IS NULL AND state NOT IN ('ready','waiting','superseded')
+                          AND change_id IN (SELECT following.id FROM aams_changes following JOIN aams_changes earlier
+                          ON earlier.id=following.predecessor_id WHERE earlier.project=? AND earlier.department=?
+                          AND earlier.lane=?)""", (change_id, project, department, current["lane"]))
+            db.execute("""UPDATE aams_dispatch SET state='superseded',note=NULL
+                          WHERE change_id=? AND state IN ('ready','waiting')""", (change_id,))
+            db.execute("""INSERT INTO aams_changes(id,project,department,scope,target,task_id,version,instruction,
+                          acceptance,revises_id,lane,roster,created,parent_id,assigned_run_id,predecessor_id,context)
+                          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       (request_id, *values, current["lane"], current["roster"], time.time(), current["parent_id"],
+                        current["assigned_run_id"], current["predecessor_id"], compact(context)))
+            self._deliver(db, request_id, "apply", agent, task_id, tuple(route),
+                          state="waiting" if leg["state"] == "waiting" else "ready")
+        self.wake.set()
+        return result
+
     def issue_delegation(self, request_id, project, task_id, expected_version, instruction, acceptance):
         request_id, project, task_id = map(sync.identifier, (request_id, project, task_id))
         if type(expected_version) is not int or not 0 <= expected_version < 1_000_000:
@@ -300,6 +453,12 @@ class ProjectBoard:
                 if tuple(prior) != (project, scope, task_id, version, instruction, acceptance):
                     raise Conflict("同一请求已绑定另一项委托")
                 return {"id": request_id, "version": version}
+            if self.history and project == self.history_project:
+                with sync.connect(self.history.path,readonly=True) as historical:
+                    if historical.execute("""SELECT 1 FROM aams_changes WHERE project=?
+                        AND (id=? OR (scope=? AND task_id=?))""",
+                        (project, request_id, PROJECT_DELEGATION, task_id)).fetchone():
+                        raise Conflict("只读历史委托已存在，请使用新任务编号")
             owner = required(db, "SELECT manager,manager_type,manager_rule FROM aams_projects WHERE id=?",
                              (project,), "本地项目不存在")
             if not all(owner):
@@ -322,6 +481,9 @@ class ProjectBoard:
                        UPDATE aams_dispatch SET state='superseded',note=NULL WHERE state IN ('ready','waiting')
                        AND change_id IN (SELECT id FROM expired)""", (project, lane))
             context = {"root_id": request_id, "root_task_id": task_id}
+            path = self._new_task_root(db, project, task_id)
+            if path:
+                context.update(evidence_root=str(path), task_evidence_bound=True)
             db.execute("""INSERT INTO aams_changes(id,project,department,scope,lane,target,task_id,version,
                        instruction,acceptance,roster,created,context) VALUES(?,?,'',?,?,?,?,?,?,?,?,?,?)""",
                        (request_id, project, scope, lane, manager, task_id, version, instruction, acceptance,
@@ -329,6 +491,38 @@ class ProjectBoard:
             self._deliver(db, request_id, "assign-department", manager, task_id, (event_type, rule))
         self.wake.set()
         return {"id": request_id, "version": version}
+
+    @staticmethod
+    def _check_task_root(db, project, task_id, path):
+        for row in db.execute("""SELECT DISTINCT project,task_id,json_extract(context,'$.evidence_root') AS path
+                                FROM aams_changes WHERE scope=? AND json_extract(context,'$.evidence_root') IS NOT NULL""",
+                              (PROJECT_DELEGATION,)):
+            same_task = (row["project"], row["task_id"]) == (project, task_id)
+            if same_task != (Path(row["path"]) == path):
+                raise Conflict("实录目录与既有项目任务绑定冲突")
+
+    def _new_task_root(self, db, project, task_id):
+        path = self.task_evidence_paths.get((project, task_id))
+        if path is None:
+            existing = db.execute("""SELECT json_extract(context,'$.evidence_root') FROM aams_changes
+                                   WHERE project=? AND task_id=? AND scope=? ORDER BY version DESC LIMIT 1""",
+                                  (project, task_id, PROJECT_DELEGATION)).fetchone()
+            if existing and existing[0]:
+                path = Path(existing[0])
+            elif self.task_evidence_root and not existing:
+                path = self.task_evidence_root / project / task_id
+                if path.resolve() != path:
+                    raise ValueError("任务实录目录不能通过链接改写")
+        if path:
+            from aams_evidence import is_link
+            self._check_task_root(db, project, task_id, path)
+            if path.resolve() != path:
+                raise ValueError("任务实录目录不能通过链接改写")
+            field = path / "field"
+            field.mkdir(parents=True, exist_ok=True)
+            if path.resolve(strict=True) != path or is_link(field):
+                raise ValueError("任务实录目录不能通过链接改写")
+        return path
 
     def pause_delegations(self, project, paused):
         project = sync.identifier(project)
@@ -349,9 +543,11 @@ class ProjectBoard:
 
     @staticmethod
     def _latest(db,row):
-        row = ProjectBoard._root(db, row)
-        return db.execute("SELECT MAX(version) FROM aams_changes WHERE project=? AND department=? AND lane=?",
-                          (row["project"],row["department"],row["lane"])).fetchone()[0]==row["version"]
+        root = ProjectBoard._root(db, row)
+        lanes = (root, row) if row["scope"] == EMPLOYEE_DELEGATION else (root,)
+        return all(db.execute("SELECT MAX(version) FROM aams_changes WHERE project=? AND department=? AND lane=?",
+                              (item["project"], item["department"], item["lane"])).fetchone()[0] == item["version"]
+                   for item in lanes)
 
     @staticmethod
     def _paused(db, row):
@@ -381,9 +577,52 @@ class ProjectBoard:
                           (id,agent),"该员工没有本版分派")
             if last["run_id"]!=after_run or last["state"] not in ("applied","blocked"):
                 raise Conflict("需要该岗位本版最后一份已生效或受阻的回执")
-            self._deliver(db,id,stage,agent,last["bound_task"],(last["event_type"],last["rule"]))
+            self._deliver(db,id,stage,agent,last["bound_task"],(last["event_type"],last["rule"]),
+                          prerequisite_token=last["prerequisite_token"])
         self.wake.set()
         return {"id":id}
+
+    def retry_assignment(self, id, project, root_id, agent, expected_version, after_run):
+        id, project, root_id, agent = map(sync.identifier, (id, project, root_id, agent))
+        if type(expected_version) is not int or expected_version < 1 or type(after_run) is not int or after_run < 1:
+            raise ValueError("需要实际委托版号和原正式轮次")
+        with sync.connect(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            change = required(db, "SELECT * FROM aams_changes WHERE id=? AND project=?", (id, project), "本项目工单不存在")
+            root = self._root(db, change)
+            if (change["scope"] not in (PROJECT_DELEGATION, DEPARTMENT_DELEGATION) or root["id"] != root_id or
+                    change["version"] != expected_version or root["version"] != expected_version or
+                    not self._latest(db, change) or self._paused(db, change)):
+                raise Conflict("仅可重交同一项目、父件和未暂停的当前分派版本")
+            if change["scope"] == PROJECT_DELEGATION:
+                stage = "assign-department"
+                route = db.execute("SELECT manager,manager_type,manager_rule FROM aams_projects WHERE id=?", (project,)).fetchone()
+            else:
+                stage = "assign-staff"
+                route = db.execute("SELECT lead,scope_type,scope_rule FROM aams_departments "
+                                   "WHERE project=? AND id=? AND delegation_only=1", (project, change["department"])).fetchone()
+            original = db.execute("SELECT * FROM aams_dispatch WHERE change_id=? AND stage=? AND agent=? AND run_id=?",
+                                  (id, stage, agent, after_run)).fetchone()
+            if (not original or original["state"] != "unverified" or original["decision_run_id"] is not None or not route or
+                    tuple(route) != (agent, original["event_type"], original["rule"])):
+                raise Conflict("需要原岗位的未核实分派轮次和当前正式绑定")
+            retry_stage = f"retry-{stage}-{after_run}"
+            response = {"id": id, "version": expected_version, "stage": retry_stage, "after_run": after_run}
+            if db.execute("SELECT 1 FROM aams_dispatch WHERE change_id=? AND stage=? AND agent=?",
+                          (id, retry_stage, agent)).fetchone():
+                return response
+            if db.execute("SELECT 1 FROM aams_changes WHERE parent_id=?", (id,)).fetchone():
+                raise Conflict("已有后续分派，不能重新决定此版本")
+            if self.loop is None:
+                raise Conflict("本地正式 Loop 未连接")
+            proof = self.loop.assignment_retry_context({**dict(change), **dict(original), "previous_proof": None})
+            unique = compact([root_id, id, expected_version, after_run, agent, original["token"]])
+            token = "aams2-" + hashlib.sha256(("assignment-retry/" + unique).encode()).hexdigest()[:32]
+            db.execute("""INSERT INTO aams_dispatch(token,change_id,stage,agent,bound_task,event_type,rule,assignment_retry)
+                          VALUES(?,?,?,?,?,?,?,?)""", (token, id, retry_stage, agent, original["bound_task"],
+                                                        original["event_type"], original["rule"], compact(proof)))
+        self.wake.set()
+        return response
 
     def _new_child(self, db, row, values, scope, department, assignee, instruction, roster, stage, route,
                    predecessor=None, proof_kind=None):
@@ -406,7 +645,7 @@ class ProjectBoard:
 
     def _dispatch_children(self, db, row, values):
         roster = json.loads(row["roster"])
-        if row["stage"] == "assign-department":
+        if assignment_stage(row["stage"]) == "assign-department":
             chosen = next(item for item in roster if item["department"] == values["evidence"])
             department = chosen["department"]
             lead = required(db, """SELECT s.agent,s.task_id,d.scope_type,d.scope_rule FROM aams_departments d
@@ -459,7 +698,7 @@ class ProjectBoard:
         if ref != delegation_evidence(row):
             raise Conflict("员工结果需要本子任务专属的现场实录")
         try:
-            record = self._bound_record(row["change_id"], ref, {row["bound_task"]}, delegation=True)
+            record = self._bound_record(row["change_id"], ref, {row["bound_task"]}, delegation=True, db=db)
         except (ValueError, OSError, TypeError) as exc:
             raise Conflict("员工现场实录缺失或与子任务不符") from exc
         if (record.get("task_id") != row["bound_task"] or record.get("version") != row["version"]
@@ -497,13 +736,18 @@ class ProjectBoard:
             if values.get("state") not in ("scoped", "assigned", "reported") or not self._latest(db,row):
                 return
             if values["state"] == "assigned":
+                if row["assignment_retry"] and db.execute("SELECT 1 FROM aams_changes WHERE parent_id=?",
+                                                          (row["change_id"],)).fetchone():
+                    raise Conflict("重交期间已有后续分派")
                 self._dispatch_children(db, row, values)
                 self.wake.set()
                 return
             if values["state"] == "reported":
                 if row["scope"] == EMPLOYEE_DELEGATION:
                     db.execute("""UPDATE aams_dispatch SET state='ready' WHERE state='waiting' AND change_id IN
-                               (SELECT id FROM aams_changes WHERE predecessor_id=?)""", (row["change_id"],))
+                               (SELECT following.id FROM aams_changes following JOIN aams_changes earlier
+                                ON earlier.id=following.predecessor_id WHERE earlier.project=? AND earlier.department=?
+                                AND earlier.lane=?)""", (row["project"], row["department"], row["lane"]))
                     self.wake.set()
                 return
             roster={a["agent"]:a for a in json.loads(row["roster"])}
@@ -534,7 +778,7 @@ class ProjectBoard:
                     return
         if row["predecessor_id"]:
             proof = json.loads(row["previous_proof"] or "{}")
-            if not proof or not self._evidence_available(row["predecessor_id"],row["previous_ref"],row["previous_task"],
+            if not proof or not self._evidence_available(row["previous_change"],row["previous_ref"],row["previous_task"],
                                                          delegation=True,record_sha=proof.get("record_sha256")):
                 note = "前序现场实录不可核对，暂缓后续派发"
                 if row["note"] != note:
@@ -561,9 +805,10 @@ class ProjectBoard:
                 if busy:
                     return
             now=time.time()
-            reserved=db.execute("""UPDATE aams_dispatch SET state='sending',retry_at=?,note=NULL
+            reserved=db.execute("""UPDATE aams_dispatch SET state='sending',retry_at=?,note=NULL,
+                prerequisite_token=COALESCE(prerequisite_token,?)
                 WHERE token=? AND state=? AND (state='ready' OR COALESCE(retry_at,0)<=?)""",
-                (now+20,row["token"],row["state"],now)).rowcount
+                (now+20,row["previous_token"],row["token"],row["state"],now)).rowcount
         if not reserved:
             return
         row["state"]="sending"
@@ -576,9 +821,16 @@ class ProjectBoard:
                     state="ready" if self._latest(db,row) else "reconciling"
                     db.execute("UPDATE aams_dispatch SET state=? WHERE token=? AND state='sending'",(state,row["token"]))
                     return
+                if row["predecessor_id"] and not row["prerequisite_token"] and not db.execute("""SELECT 1 FROM aams_changes WHERE id=?
+                      AND version=(SELECT MAX(version) FROM aams_changes WHERE project=? AND department=?
+                                   AND lane=(SELECT lane FROM aams_changes WHERE id=?))""",
+                      (row["previous_change"], row["project"], row["department"], row["predecessor_id"])).fetchone():
+                    db.execute("UPDATE aams_dispatch SET state='ready',prerequisite_token=NULL WHERE token=? AND state='sending'",
+                               (row["token"],))
+                    return
                 number,routed=self.loop.send(key,row)
         except NotSent:
-            self._save(row,{"state":"ready","note":"连接在发送前失败，等待恢复"})
+            self._save(row,{"state":"ready","note":"连接在发送前失败，等待恢复","prerequisite_token":None})
             return
         except Rejected:
             self._save(row,{"state":"unrouted","note":"Loop 已明确拒绝事件"})
@@ -599,37 +851,63 @@ class ProjectBoard:
             self.presence_at=time.monotonic()
             with sync.connect(self.path,readonly=True) as db:
                 rows=db.execute("""SELECT d.*,c.id,c.task_id,c.project,c.department,c.scope,c.lane,c.version,c.instruction,c.acceptance,
-                    c.roster,c.parent_id,c.assigned_run_id,c.predecessor_id,c.context,
-                    previous.proof AS previous_proof,previous.result AS previous_result,
+                    c.roster,c.parent_id,c.assigned_run_id,c.predecessor_id,c.context,c.revises_id,
+                    json_extract(root.context,'$.evidence_root') AS evidence_root,
+                    previous.change_id AS previous_change,previous.token AS previous_token,previous.proof AS previous_proof,
+                    previous.result AS previous_result,
                     previous.evidence AS previous_ref,previous.bound_task AS previous_task
                     FROM aams_dispatch d JOIN aams_changes c ON d.change_id=c.id
-                    LEFT JOIN aams_dispatch previous ON previous.change_id=c.predecessor_id AND previous.state='reported'
-                    WHERE d.state IN (?,?,?,?,?,?,?,'reconciling') ORDER BY c.created,d.rowid""",PENDING).fetchall()
+                    LEFT JOIN aams_changes root ON root.id=json_extract(c.context,'$.root_id')
+                    LEFT JOIN aams_changes first ON first.id=c.predecessor_id
+                    LEFT JOIN aams_changes latest ON latest.id=(SELECT pc.id FROM aams_changes pc
+                         WHERE pc.project=first.project AND pc.department=first.department AND pc.lane=first.lane
+                         ORDER BY pc.version DESC LIMIT 1)
+                    LEFT JOIN aams_dispatch previous ON previous.token=COALESCE(d.prerequisite_token,
+                         (SELECT pd.token FROM aams_dispatch pd WHERE pd.change_id=latest.id AND pd.state='reported'
+                          ORDER BY pd.rowid DESC LIMIT 1))
+                    WHERE d.state IN (?,?,?,?,?,?,?,'reconciling')
+                       OR (d.state='unverified' AND d.legacy_task_event=1 AND d.note=?)
+                    ORDER BY c.created,d.rowid""",(*PENDING, EVENT_BINDING_CONFLICT)).fetchall()
             for source in rows:
                 row=dict(source)
                 try:
                     self._advance(row)
                 except Conflict as exc:
-                    self._save(row,{"state":"unverified","note":str(exc)})
+                    if row["state"]!="unverified" or row["note"]!=str(exc):
+                        self._save(row,{"state":"unverified","note":str(exc)})
                 except (OSError,ValueError,KeyError,TypeError,http.client.HTTPException,sqlite3.Error):
                     note="等待 Loop 岗位恢复" if row["state"]=="ready" else "原事件待核对，保留已知回执"
-                    if row["note"]!=note:
+                    if row["state"]!="unverified" and row["note"]!=note:
                         self._save(row,{"note":note})
 
-    def _record_path(self,ref,delegation=False):
-        root = self.delegation_evidence_root if delegation else self.evidence_root
+    def _record_path(self,ref,root):
         if not root or not isinstance(ref,str) or not re.fullmatch(r"field/[\w.-]{1,160}\.json",ref):
             raise ValueError("需要工单现场目录内的实际 JSON 证据")
         field=root/"field"
         name=field/Path(ref).name
         from aams_evidence import is_link,local_file
-        if is_link(field) or field.resolve(strict=True).parent!=root:
+        if root.resolve(strict=True) != root or is_link(field) or field.resolve(strict=True).parent!=root:
             raise ValueError("实录目录位置无效")
         return local_file(field.resolve(strict=True),name.name)
 
-    def _bound_record(self,change_id,ref,tasks,delegation=False,record_sha=None):
+    def _bound_record(self,change_id,ref,tasks,delegation=False,record_sha=None,db=None):
         from aams_evidence import as_json
-        record=as_json(self._record_path(ref,delegation))
+        path = self.evidence_root
+        root_binding = {}
+        if delegation:
+            if db is None:
+                with sync.connect(self.path,readonly=True) as reader:
+                    return self._bound_record(change_id,ref,tasks,True,record_sha,reader)
+            change = required(db, "SELECT * FROM aams_changes WHERE id=?", (change_id,), "工单不存在")
+            root = self._root(db, change)
+            context = json.loads(root["context"])
+            path = Path(context["evidence_root"]) if context.get("evidence_root") else self.delegation_evidence_root
+            if context.get("evidence_root"):
+                root_binding = {"project": root["project"], "root_id": root["id"], "root_task_id": root["task_id"]}
+        record=as_json(self._record_path(ref,path))
+        if root_binding and any(record.get(key) != value for key, value in root_binding.items()
+                                if key in record or context.get("task_evidence_bound")):
+            raise ValueError("实录与项目委托根任务不符")
         if any(k in record and record[k] not in tasks for k in ("task","task_id")):
             raise ValueError("实录声明的任务与该岗位不符")
         if "change_id" in record:
@@ -643,7 +921,14 @@ class ProjectBoard:
             raise ValueError("实录内容已不同于正式回执核验时的记录")
         return record
 
-    def attachment(self,change_id,ref):
+    def attachment(self,change_id,ref,history=False):
+        if history:
+            if not self.history:
+                raise ValueError("只读历史库未配置")
+            with sync.connect(self.history.path,readonly=True) as db:
+                required(db, "SELECT id FROM aams_changes WHERE id=? AND project=?", (change_id, self.history_project),
+                         "该项目没有此历史工单")
+            return self.history.attachment(change_id, ref)
         with sync.connect(self.path,readonly=True) as db:
             change = required(db, "SELECT scope FROM aams_changes WHERE id=?", (change_id,), "工单不存在")
             legs=db.execute("SELECT bound_task,proof FROM aams_dispatch WHERE change_id=? AND stage!='scope' AND evidence=?",
@@ -651,16 +936,16 @@ class ProjectBoard:
             tasks={r["bound_task"] for r in legs}
             if not tasks and db.execute("SELECT 1 FROM aams_reviews WHERE change_id=? AND evidence=?",(change_id,ref)).fetchone():
                 tasks={r[0] for r in db.execute("SELECT bound_task FROM aams_dispatch WHERE change_id=?",(change_id,))}
-        if not tasks:
-            raise ValueError("该文件不在本单回执中")
-        record_sha=next((json.loads(r["proof"])["record_sha256"] for r in legs if r["proof"]),None)
-        return self._bound_record(change_id,ref,tasks,change["scope"]==EMPLOYEE_DELEGATION,record_sha)
+            if not tasks:
+                raise ValueError("该文件不在本单回执中")
+            record_sha=next((json.loads(r["proof"])["record_sha256"] for r in legs if r["proof"]),None)
+            return self._bound_record(change_id,ref,tasks,change["scope"]==EMPLOYEE_DELEGATION,record_sha,db)
 
-    def _evidence_available(self,change_id,ref,task,delegation=False,record_sha=None):
+    def _evidence_available(self,change_id,ref,task,delegation=False,record_sha=None,db=None):
         if not ref:
             return False
         try:
-            self._bound_record(change_id,ref,{task},delegation,record_sha)
+            self._bound_record(change_id,ref,{task},delegation,record_sha,db)
             return True
         except (ValueError,OSError,TypeError):
             return False
@@ -733,13 +1018,17 @@ class ProjectBoard:
         change["deliveries"]=[]
         for result in db.execute("""SELECT stage,agent,bound_task,state,event_id,run_id,decision_run_id,session,
                rules_version,decision_session,claimed_at,applied_at,finished_at,result,evidence,note,model,effort,
-               model_source,proof FROM aams_dispatch WHERE change_id=? ORDER BY rowid""",(row["id"],)):
+               model_source,proof,assignment_retry FROM aams_dispatch WHERE change_id=? ORDER BY rowid""",(row["id"],)):
             leg=dict(result)
+            retry = leg.pop("assignment_retry")
+            if retry:
+                original = json.loads(retry)
+                leg["retry_from"] = {key: original[key] for key in ("run_id", "event_id", "session", "original_final_sha256")}
             leg["targets"]=json.loads(leg["evidence"]) if leg["state"]=="scoped" else []
             leg["proof"]=json.loads(leg["proof"]) if leg["proof"] else None
-            leg["evidence_available"]=leg["stage"] not in ("scope", *ASSIGNMENT_STAGES) and self._evidence_available(
+            leg["evidence_available"]=leg["stage"] != "scope" and not assignment_stage(leg["stage"]) and self._evidence_available(
                 row["id"],leg["evidence"],leg["bound_task"],row["scope"]==EMPLOYEE_DELEGATION,
-                (leg["proof"] or {}).get("record_sha256"))
+                (leg["proof"] or {}).get("record_sha256"),db)
             change["deliveries"].append(leg)
         change["reviews"]=[dict(v) for v in db.execute("""SELECT id,reviewer,review_run,source,conclusion,candidate,
              commit_sha AS "commit",pr,evidence,created FROM aams_reviews WHERE change_id=? ORDER BY created""",(row["id"],))]
@@ -747,31 +1036,53 @@ class ProjectBoard:
         change["applied_by"]=sorted({d["agent"] for d in change["deliveries"] if d["applied_at"]})
         return change
 
-    def _delegation_view(self, db, row):
+    def _delegation_view(self, db, row, historical=False):
         change = self._change_view(db, row)
         change.update({k: row[k] for k in ("department", "parent_id", "assigned_run_id", "predecessor_id")})
+        change["revises_id"] = row["revises_id"] if "revises_id" in row.keys() else None
         context = json.loads(row["context"])
         change["delegated_by"] = context.get("delegated_by")
         change["proof_kind"] = context.get("proof_kind")
-        change["children"] = [self._delegation_view(db, child) for child in db.execute(
-            "SELECT * FROM aams_changes WHERE parent_id=? ORDER BY rowid", (row["id"],))]
+        change["children"], current_states = [], {}
+        for child in db.execute("SELECT * FROM aams_changes WHERE parent_id=? ORDER BY rowid", (row["id"],)):
+            view = self._delegation_view(db, child, historical)
+            change["children"].append(view)
+            current_states[child["lane"]] = view["state"]
         change["state"] = change["deliveries"][-1]["state"]
-        if change["children"] and all(c["state"] == "reported" for c in change["children"]):
+        if current_states and all(state == "reported" for state in current_states.values()):
             change["state"] = "reported"
-        change["current"] = self._latest(db, row)
+        change["current"] = not historical and self._latest(db, row)
+        if historical:
+            change["historical"] = True
+            if row["department"]:
+                department = db.execute("SELECT name FROM aams_departments WHERE project=? AND id=?",
+                                        (row["project"], row["department"])).fetchone()
+                change["department_name"] = department["name"] if department else row["department"]
         return change
 
     def view(self,project):
         project=sync.identifier(project)
+        historic = []
+        archived_project = None
+        if self.history and project == self.history_project:
+            with sync.connect(self.history.path,readonly=True) as db:
+                db.execute("BEGIN")
+                archived_project = dict(db.execute("SELECT id,name,manager FROM aams_projects WHERE id=?", (project,)).fetchone())
+                historic = [self.history._delegation_view(db, row, historical=True) for row in db.execute(
+                    "SELECT * FROM aams_changes WHERE project=? AND scope=? ORDER BY created DESC,id", (project, PROJECT_DELEGATION))]
         with sync.connect(self.path,readonly=True) as db:
             db.execute("BEGIN")
-            registration=required(db,"SELECT id,name,manager,delegations_paused FROM aams_projects WHERE id=?",
-                                  (project,),"本地未登记该项目")
+            registration=db.execute("SELECT id,name,manager,delegations_paused FROM aams_projects WHERE id=?",(project,)).fetchone()
+            if not registration:
+                if archived_project:
+                    return {**archived_project, "can_delegate": False, "delegations_paused": False,
+                            "delegations": historic, "departments": []}
+                raise ValueError("本地未登记该项目")
             view={k:registration[k] for k in ("id","name","manager")}
             view["delegations_paused"]=bool(registration["delegations_paused"])
             view["can_delegate"]=bool(self.loop is not None and view["manager"])
             view["delegations"]=[self._delegation_view(db, row) for row in db.execute(
-                "SELECT * FROM aams_changes WHERE project=? AND scope=? ORDER BY created DESC,id", (project,PROJECT_DELEGATION))]
+                "SELECT * FROM aams_changes WHERE project=? AND scope=? ORDER BY created DESC,id", (project,PROJECT_DELEGATION))] + historic
             view["departments"]=[]
             for dept in db.execute("SELECT * FROM aams_departments WHERE project=? ORDER BY rowid",(project,)):
                 key=(project,dept["id"])
@@ -780,6 +1091,8 @@ class ProjectBoard:
                 for row in db.execute("SELECT * FROM aams_changes WHERE project=? AND department=? ORDER BY created DESC,id",key):
                     c=self._change_view(db,row)
                     c["parent_id"]=row["parent_id"]
+                    c["revises_id"]=row["revises_id"]
+                    c["current"]=self._latest(db,row)
                     scope_leg=next((d for d in c["deliveries"] if d["stage"]=="scope" and d["state"]=="scoped"),None)
                     recipients=set(c["applied_by"])
                     times=[]
@@ -807,7 +1120,8 @@ class ProjectBoard:
                     legs=[(c,d) for c in changes for d in reversed(c["deliveries"])
                           if d["agent"]==agent and d["bound_task"]==s["task_id"]]
                     person=next((c for c in changes if c["scope"]=="person" and c["agent"]==agent and c["task_id"]==s["task_id"]),None)
-                    latest=legs[0][1] if legs else None
+                    delegated=next(((c,d) for c,d in legs if c["scope"]==EMPLOYEE_DELEGATION and c["current"]),None)
+                    latest=delegated[1] if delegated else legs[0][1] if legs else None
                     history=self._history(s) if not latest else None
                     proof=latest or history or {}
                     channel="loop" if s["event_type"] or (lead and dept["scope_type"]) else "observe"
@@ -818,11 +1132,15 @@ class ProjectBoard:
                     if manual:
                         manual["source"]="本地岗位自报"
                     employee={"id":agent,"name":s["name"],"lead":lead,"channel":channel,"status":status,
-                       "can_correct":bool(self.loop is not None and s["event_type"] and s["rule"] and not dept["delegation_only"]),
+                       "can_correct":bool(self.loop is not None and s["event_type"] and s["rule"] and not dept["paused"]
+                                          and (delegated and not view["delegations_paused"] or not dept["delegation_only"])),
                        "model":proof.get("model"),"effort":proof.get("effort"),"model_source":proof.get("model_source"),
-                       "task":{"id":s["task_id"],"title":s["task_title"],"version":person["version"] if person else 0},
+                       "task":{"id":s["task_id"],"title":delegated[0]["instruction"] if delegated else s["task_title"],
+                               "version":delegated[0]["version"] if delegated else person["version"] if person else 0},
                        "work_status":proof.get("state") or ("self_report" if manual else "registered"),
                        "last_delivery":latest,"history":history,"manual":manual}
+                    if delegated:
+                        employee["task"]["change_id"]=delegated[0]["id"]
                     department["employees"].append(employee)
                 pending=sum(any(d["state"]=="reported" for d in c["deliveries"]) and not c["reviews"]
                             for c in changes if c["scope"] not in DELEGATION_SCOPES)

@@ -1,5 +1,6 @@
 """Bind department and personal revisions to actual local Loop runs."""
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,13 @@ def instant(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
+def assignment_stage(stage):
+    if stage in ASSIGNMENT_STAGES:
+        return stage
+    retry = re.fullmatch(r"retry-(assign-department|assign-staff)-[1-9]\d*", stage)
+    return retry[1] if retry else None
+
+
 def delegation_evidence(row):
     suffix = "-" + row["stage"].removeprefix("report-") if row["stage"].startswith("report-") else ""
     return f"field/record-{row['change_id']}{suffix}.json"
@@ -37,8 +45,45 @@ class ProjectLoop(LocalLoop):
     def route(self, row):
         return row["event_type"], row["rule"], row["agent"]
 
+    def assignment_retry_context(self, row):
+        observed = self.observe(row, include_summary=True)
+        binding = ("event_id", "run_id", "session", "claimed_at", "finished_at", "rules_version")
+        if not observed or not isinstance(observed.get("formal_summary"), str) or any(
+                observed.get(key) != row[key] or not row[key] for key in binding):
+            raise Conflict("无法把原分派与正式完成轮次及原会话核对")
+        summary = observed["formal_summary"]
+        prefix = "AAMS/2 " + row["token"] + " "
+        start, end = instant(row["claimed_at"]), instant(row["finished_at"])
+        origin = (self.codex_home / "sessions").resolve()
+        finals = []
+        for path in self._rollouts(row["session"], start):
+            path = path.resolve(strict=True)
+            if not path.is_relative_to(origin):
+                raise Conflict("原分派终稿不在已登记的 Codex 会话目录")
+            with path.open("rb") as stream:
+                for line in stream:
+                    event = json.loads(line)
+                    item = event.get("payload", {})
+                    if (event.get("type") != "response_item" or item.get("type") != "message" or
+                            item.get("role") != "assistant" or item.get("phase") not in ("final", "final_answer") or
+                            not start <= instant(event["timestamp"]) <= end):
+                        continue
+                    words = "".join(p["text"] for p in item.get("content", []) if p.get("type") == "output_text")
+                    if not words.startswith(prefix) or len(words.encode("utf-8")) > 16_000:
+                        continue
+                    first_line = words.splitlines()[0]
+                    if (first_line.encode("utf-16-le")[:1000] != summary.encode("utf-16-le", "surrogatepass")):
+                        continue
+                    finals.append({"original_final": words, "original_final_sha256": hashlib.sha256(words.encode()).hexdigest(),
+                                   "original_final_utc": event["timestamp"], "original_rollout": path.relative_to(origin).as_posix()})
+        if len(finals) != 1:
+            raise Conflict("未找到唯一与正式首行相符的原岗位终稿")
+        return {**{key: row[key] for key in (*binding, "agent", "stage", "token")},
+                "original_hub_summary": summary, **finals[0]}
+
     def event(self, row):
         prefix = "AAMS/2 " + row["token"] + " "
+        stage = assignment_stage(row["stage"])
         formats = ([prefix+"SCOPE agent[,agent...] | 判断依据（无影响用 NONE）"]
                    if row["stage"] == "scope" else
                    [prefix+"APPLIED | 已落实的具体调整 | 证据", prefix+"APPLIED_RESULT | 应用后的实际结果 | 证据"])
@@ -51,30 +96,41 @@ class ProjectLoop(LocalLoop):
             detail["continuation"] = "同版续收。仅核验本版已经生成的证据，禁止重复执行或重开游戏。"
             detail["after_run"] = int(row["stage"].removeprefix("report-"))
         if row["scope"] in DELEGATION_SCOPES:
-            detail.update(json.loads(row["context"]), stage=row["stage"], parent_id=row["parent_id"],
+            detail.update(json.loads(row["context"]), stage=stage or row["stage"], parent_id=row["parent_id"],
                           assigned_run_id=row["assigned_run_id"])
             if row["scope"] == EMPLOYEE_DELEGATION:
                 detail["evidence_file"] = delegation_evidence(row)
+                if row.get("evidence_root") and not row.get("legacy_task_event"):
+                    detail["evidence_root"] = row["evidence_root"]
+                    detail["evidence_binding"] = {key: detail[key] for key in
+                        ("project", "root_id", "root_task_id", "change_id", "task_id", "version")}
             if row["previous_proof"]:
-                detail["previous"] = {"id": row["predecessor_id"], "receipt": row["previous_result"],
+                detail["previous"] = {"id": row["previous_change"], "receipt": row["previous_result"],
                                       "evidence_file": row["previous_ref"], "task_id": row["previous_task"],
                                       **json.loads(row["previous_proof"])}
-            if row["stage"] == "assign-department":
+            if stage == "assign-department":
                 detail["receipt_format"] = [prefix + "DEPARTMENT 部门ID | 分派范围与理由", detail["receipt_format"][-1]]
-            elif row["stage"] == "assign-staff":
+            elif stage == "assign-staff":
                 detail["receipt_format"] = [prefix + 'STAFF | [["员工ID","具体子任务范围"],["员工ID","具体子任务范围"]]',
                                             detail["receipt_format"][-1]]
+            if stage and stage != row["stage"]:
+                detail["assignment_retry"] = json.loads(row["assignment_retry"])
+                detail["continuation"] = ("你是原岗位的新正式轮次。核对同一父件、部门、版本和原终稿后，由你本人重新决定，"
+                                          "用本事件的新绑定码交一整行。含 AAMS/2 前缀和绑定码最多 499 个 UTF-16 单元，"
+                                          "建议不超过 450 个。STAFF 每项范围最多 240 字符，简写并可引用父单原文。"
+                                          "不要沿用旧绑定码、重复派单或替其它岗位执行。")
         return {"id":row["token"],"type":row["event_type"],"subject":row["token"],
                 "summary":f'{row["department"]} · {row["scope"]} v{row["version"]}',
                 "detail":json.dumps(detail,ensure_ascii=False,separators=(",",":"))}
 
     def receipt(self, row, summary):
         prefix = "AAMS/2 " + row["token"] + " "
+        stage = assignment_stage(row["stage"])
         if not isinstance(summary,str) or not summary.startswith(prefix) or len(summary.encode("utf-16-le")) >= 1000:
             raise Conflict("回执的绑定码或长度无效")
         receipt = summary[len(prefix):]
         command, separator, payload = receipt.partition("|")
-        if row["stage"] == "assign-staff" and separator and command.strip() == "STAFF":
+        if stage == "assign-staff" and separator and command.strip() == "STAFF":
             try:
                 assignments = json.loads(payload)
                 if not isinstance(assignments, list) or not 1 <= len(assignments) <= 10:
@@ -96,7 +152,7 @@ class ProjectLoop(LocalLoop):
         parts = [s.strip() for s in receipt.split("|")]
         if len(parts)==3 and all(parts) and parts[0]=="BLOCKED":
             return "blocked",parts[1],parts[2]
-        if row["stage"] == "assign-department" and len(parts) == 2 and parts[0].startswith("DEPARTMENT ") and parts[1]:
+        if stage == "assign-department" and len(parts) == 2 and parts[0].startswith("DEPARTMENT ") and parts[1]:
             department = parts[0][len("DEPARTMENT "):]
             if any(item["department"] == department for item in json.loads(row["roster"])):
                 return "assigned", parts[1], department
@@ -107,7 +163,7 @@ class ProjectLoop(LocalLoop):
             if len(agents)!=len(set(agents)) or not set(agents).issubset(roster):
                 raise Conflict("负责人所选岗位不属于本版可控任务范围")
             return "scoped",parts[1],json.dumps(agents,ensure_ascii=False,separators=(",",":"))
-        if row["stage"] not in (*ASSIGNMENT_STAGES, "scope") and len(parts)==3 and all(parts) and parts[0] in ("APPLIED","APPLIED_RESULT"):
+        if stage is None and row["stage"] != "scope" and len(parts)==3 and all(parts) and parts[0] in ("APPLIED","APPLIED_RESULT"):
             return ("applied" if parts[0]=="APPLIED" else "reported"),parts[1],parts[2]
         raise Conflict("回执缺少本岗位要求的作用范围、实际结果或证据")
 

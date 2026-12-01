@@ -564,7 +564,7 @@ const workspaceDeliveryStates = {
 };
 
 const workerCommandStates = {
-  queued: "已排队", acknowledged: "已领取", completed: "已回报", rejected: "已拒绝",
+  queued: "已排队", acknowledged: "已领取", completed: "已回报", rejected: "已拒绝", superseded: "已被新版替代",
 };
 
 function workerReport(detail) {
@@ -626,10 +626,12 @@ function attachWorkspaceWorkers(project, snapshot) {
       employee.worker = {
         task: worker.task, status: worker.status, freshness: worker.freshness, source: worker.source,
         updated: worker.updated, last_polled: worker.last_polled, currentConsumer, loopActor: loopActors.has(worker.id),
+        assignment: worker.task_assignment, currentTask: worker.current_task,
         ...workerReport(worker.detail),
         latest: latestWorkerCommand(personal, "created"),
         claimed: latestWorkerCommand(acknowledged, "claimed"),
         returned: latestWorkerCommand(returned, "completed"),
+        earlierTasks: personal.filter(command => command.task_id && command.id !== worker.task_assignment?.command_id),
       };
     }
   }
@@ -780,11 +782,12 @@ function renderWorkspaceProject(project) {
 
 function renderWorkspaceDelegations(project) {
   const area = $("project-delegations");
-  area.hidden = !project.manager;
+  area.hidden = !project.manager && !project.delegations.length;
   if (area.hidden) return;
   const open = new Set([...area.querySelectorAll("details[open]")].map(item => item.dataset.delegation));
   const header = el("div", "mainline-heading");
-  header.append(el("h3", "", "项目委托"), el("span", "workspace-muted", "项目管理员 · " + project.manager));
+  header.append(el("h3", "", "项目委托"));
+  if (project.manager) header.append(el("span", "workspace-muted", "项目管理员 · " + project.manager));
   if (project.can_delegate) {
     header.append(workspaceButton("提交项目委托", () => editWorkspaceDelegation(project)),
       workspaceButton(project.delegations_paused ? "恢复委托派发" : "暂停后续委托派发", () => editWorkspaceDelegationPause(project)));
@@ -800,14 +803,16 @@ function renderDelegation(project, delegation, open) {
   details.dataset.delegation = delegation.id;
   details.open = open.has(delegation.id);
   const department = project.departments.find(item => item.id === delegation.department);
-  const status = delegation.current ? workspaceDeliveryStates[delegation.state] : "历史版本";
-  const title = [delegation.task_id, "v" + delegation.version, department?.name, delegation.agent, status];
+  const status = delegation.current || delegation.historical ? workspaceDeliveryStates[delegation.state] : "历史版本";
+  const title = [delegation.task_id, "v" + delegation.version, delegation.department_name || department?.name,
+    delegation.agent, status, delegation.historical ? "只读历史" : ""];
   details.append(el("summary", "", title.filter(Boolean).join(" · ")),
     el("p", "workspace-line-content", delegation.instruction));
   if (!delegation.parent_id) details.append(el("p", "workspace-line-content", "验收 · " + delegation.acceptance));
   const facts = el("dl", "employee-facts");
   appendFact(facts, "委托编号", delegation.id);
   if (delegation.parent_id) appendFact(facts, "上级委托", delegation.parent_id);
+  if (delegation.revises_id) appendFact(facts, "纠正前指令", delegation.revises_id);
   if (delegation.assigned_run_id) appendFact(facts, "分派来源", delegation.delegated_by + " · Loop #" + delegation.assigned_run_id);
   if (delegation.predecessor_id) appendFact(facts, "前序任务", delegation.predecessor_id);
   details.append(facts);
@@ -820,11 +825,12 @@ function renderDelegation(project, delegation, open) {
     for (const [label, value] of [
       ["事件", delivery.event_id], ["会话", delivery.session], ["续办会话", delivery.decision_session],
       ["规则版本", delivery.rules_version], ["接收时间", delivery.claimed_at],
+      ["原分派轮次", delivery.retry_from?.run_id], ["原分派会话", delivery.retry_from?.session],
       ["回执", delivery.result], ["备注", delivery.note], ["候选", delivery.proof?.candidate], ["提交", delivery.proof?.commit],
     ]) if (value) appendFact(proof, label, String(value));
     receipt.append(proof);
     if (delivery.evidence_available) receipt.append(workspaceButton("查看现场证据",
-      () => openWorkspaceAttachment(delegation.id, delivery.evidence)));
+      () => openWorkspaceAttachment(delegation.id, delivery.evidence, delegation.historical)));
     if (delivery.proof?.pr) {
       const link = el("a", "", "打开 GitHub PR");
       link.href = delivery.proof.pr;
@@ -835,6 +841,11 @@ function renderDelegation(project, delegation, open) {
     if (delegation.current && delegation.proof_kind && delivery === delegation.deliveries.at(-1) &&
         ["applied", "blocked"].includes(delivery.state) && delivery.run_id && project.can_delegate) {
       receipt.append(workspaceButton("续收同版结果", () => editWorkspaceContinuation(delegation, delivery)));
+    }
+    if (delegation.current && project.can_delegate && !project.delegations_paused && !department?.paused &&
+        !delegation.children.length && delivery === delegation.deliveries.at(-1) && delivery.state === "unverified" &&
+        ["assign-department", "assign-staff"].includes(delivery.stage) && delivery.run_id && delivery.session) {
+      receipt.append(workspaceButton("请原岗位重新提交分派", () => editWorkspaceAssignmentRetry(project, delegation, delivery)));
     }
     details.append(receipt);
   }
@@ -982,6 +993,10 @@ function workerInstant(value) {
   return Number.isFinite(instant.getTime()) ? instant.toISOString() : null;
 }
 
+function workerCommandLabel(command) {
+  return command.task_id ? [command.task_id, "v" + command.task_version, command.id].join(" · ") : command.id;
+}
+
 function renderEmployee(project, department, employee, detailOpen) {
   const card = el("article", "employee-card");
   card.dataset.employee = employee.id;
@@ -994,8 +1009,10 @@ function renderEmployee(project, department, employee, detailOpen) {
   const name = el("h4", "", employee.name);
   if (employee.lead) name.append(el("span", "employee-role", "负责人"));
   heading.append(name);
-  const task = el("p", "work-title", employee.task?.title || "暂无当前工作");
-  if (employee.task) task.append(el("span", "employee-role work-version", "v" + employee.task.version));
+  const assignedTask = local?.currentTask;
+  const task = el("p", "work-title", assignedTask?.id || employee.task?.title || "暂无当前工作");
+  const displayedVersion = assignedTask?.version ?? employee.task?.version;
+  if (Number.isInteger(displayedVersion)) task.append(el("span", "employee-role work-version", "v" + displayedVersion));
   const facts = el("dl", "employee-facts");
   const workState = current ? workspaceDeliveryStates[current.state] : history ? loopStates[history.state]
     : local || employee.manual ? states[(local || employee.manual).status] : employee.task ? "已登记" : "待分配";
@@ -1027,7 +1044,7 @@ function renderEmployee(project, department, employee, detailOpen) {
   }
   card.append(heading, task, facts, receipts);
 
-  if (employee.task && !department.delegation_only) {
+  if (employee.task && (!department.delegation_only || employee.task.change_id)) {
     const loop = employee.channel === "loop";
     const correct = workspaceButton("纠正此 Agent", () => loop
       ? editWorkspaceChange(project, department, employee) : editWorkspaceWorker(project, department, employee));
@@ -1035,6 +1052,11 @@ function renderEmployee(project, department, employee, detailOpen) {
     correct.disabled = loop ? !employee.can_correct : !canCorrectWorker(project, department, employee);
     if (correct.disabled) correct.title = loop ? "当前工作暂不能接收纠正" : "等待本人最新心跳和收件箱轮询";
     card.append(correct);
+    if (!loop && canCorrectWorker(project, department, employee)) {
+      const assign = workspaceButton("分配新任务", () => editWorkspaceWorker(project, department, employee, "assign"));
+      assign.dataset.workspaceAction = department.id + ":" + employee.id + ":assign";
+      card.append(assign);
+    }
   }
   card.append(renderEmployeeDetails(project, department, employee, detailOpen));
   return card;
@@ -1052,9 +1074,12 @@ function renderEmployeeDetails(project, department, employee, open) {
   appendFact(facts, "在岗", employee.channel === "observe" ? states[worker?.status] || "仅观察"
     : employee.status === "unknown" ? "在线情况未知" : workspaceAgentStates[employee.status] || "在线情况未知");
   if (employee.model_source) appendFact(facts, "模型来源", employee.model_source);
+  if (employee.task.change_id) appendFact(facts, "当前任务", employee.task.id);
   if (current) {
-    const change = currentChange(department, current);
-    if (change) appendFact(facts, "指令版本", (change.parent_id ? "项目委托" : change.scope === "person" ? "个人纠正" : "部门主线") + " v" + change.version);
+    const change = employee.task.change_id ? department.changes.find(item => item.id === employee.task.change_id)
+      : currentChange(department, current);
+    if (change) appendFact(facts, "指令版本", (change.revises_id || change.scope === "person" ? "个人纠正" :
+      change.parent_id ? "项目委托" : "部门主线") + " v" + change.version);
     if (current.event_id) appendFact(facts, "事件", "#" + current.event_id);
     if (current.run_id) appendFact(facts, "轮次", "#" + current.run_id);
     if (current.note) appendFact(facts, "说明", current.note);
@@ -1073,16 +1098,17 @@ function renderEmployeeDetails(project, department, employee, open) {
       appendFact(facts, "本人自报模型", worker.model + " / " + worker.effort);
     }
     if (worker.last_polled) appendFact(facts, "最近轮询", date(worker.last_polled));
+    if (worker.currentTask) appendFact(facts, "当前领用", worker.currentTask.id + " · v" + worker.currentTask.version);
     if (worker.latest) {
-      appendFact(facts, "本次指令", worker.latest.id + " · " + workerCommandStates[worker.latest.state]);
+      appendFact(facts, "本次指令", workerCommandLabel(worker.latest) + " · " + workerCommandStates[worker.latest.state]);
     }
     if (worker.claimed) {
       const label = worker.claimed.id === worker.latest?.id ? "本次领取" : "上次领取";
-      appendFact(facts, label, worker.claimed.id + " · " + worker.claimed.claimant + " · " + date(worker.claimed.claimed));
+      appendFact(facts, label, workerCommandLabel(worker.claimed) + " · " + worker.claimed.claimant + " · " + date(worker.claimed.claimed));
     }
     if (worker.returned) {
       const label = worker.returned.id === worker.latest?.id ? "本次回报" : "上次回报";
-      appendFact(facts, label, worker.returned.id + " · " + date(worker.returned.completed));
+      appendFact(facts, label, workerCommandLabel(worker.returned) + " · " + date(worker.returned.completed));
       appendFact(facts, "回报内容", worker.returned.result);
     }
   } else if (employee.manual) {
@@ -1090,6 +1116,18 @@ function renderEmployeeDetails(project, department, employee, open) {
     if (employee.manual.detail) appendFact(facts, "自报说明", employee.manual.detail);
   }
   details.append(facts);
+  if (worker?.earlierTasks.length) {
+    const log = el("details");
+    log.append(el("summary", "", "任务指令历史"));
+    const records = el("ol");
+    for (const command of worker.earlierTasks) {
+      const item = el("li", "", workerCommandLabel(command) + " · " + workerCommandStates[command.state]);
+      if (command.result) item.append(el("p", "workspace-line-content", command.result));
+      records.append(item);
+    }
+    log.append(records);
+    details.append(log);
+  }
   return details;
 }
 
@@ -1270,7 +1308,7 @@ function editWorkspaceChange(project, department, employee = null) {
   if (!Number.isInteger(expectedVersion) || expectedVersion < 0) return;
   showWorkspaceDialog(employee ? "纠正此 Agent" : "调整主线", {
     kind: employee ? "person" : "mainline",
-    context: [project.name, department.name, employee?.name, employee?.task.title, "当前 v" + expectedVersion].filter(Boolean).join(" / "),
+    context: [project.name, department.name, employee?.name, employee?.task.id, "当前 v" + expectedVersion].filter(Boolean).join(" / "),
     fields: [{name: "instruction", label: employee ? "纠正指令" : "新主线", multiline: true},
       {name: "acceptance", label: "验收条件", multiline: true}],
     submitText: "提交指令",
@@ -1278,6 +1316,7 @@ function editWorkspaceChange(project, department, employee = null) {
       request_id: requestId, project: project.id, department: department.id,
       scope: employee ? "person" : "mainline", agent: employee?.id || null,
       task_id: employee?.task.id || null, expected_version: expectedVersion, ...values,
+      ...(employee?.task.change_id ? {change_id: employee.task.change_id} : {}),
     }),
     done: data => {
       workspaceMessage("已登记 v" + data.version + "，接收与生效以回执为准。");
@@ -1286,30 +1325,40 @@ function editWorkspaceChange(project, department, employee = null) {
   });
 }
 
-function editWorkspaceWorker(project, department, employee) {
-  showWorkspaceDialog("纠正此 Agent", {
+function editWorkspaceWorker(project, department, employee, action = "correct") {
+  const assigning = action === "assign";
+  const task = employee.worker.assignment || employee.task;
+  const fields = assigning ? [{name: "task_id", label: "任务编号", pattern: "[A-Za-z0-9_\\-]+", maxLength: 80}] : [];
+  fields.push({name: "instruction", label: assigning ? "任务指令" : "纠正指令", multiline: true},
+    {name: "acceptance", label: "验收条件", multiline: true});
+  showWorkspaceDialog(assigning ? "分配新任务" : "纠正此 Agent", {
     kind: "worker",
-    context: [project.name, department.name, employee.name, employee.task.title, "本人任务 · " + employee.worker.task].join(" / "),
-    fields: [{name: "instruction", label: "纠正指令", multiline: true},
-      {name: "acceptance", label: "验收条件", multiline: true}],
+    context: [project.name, department.name, employee.name, ...(assigning ? [] : [task.id, "当前 v" + task.version])].join(" / "),
+    fields,
     submitText: "提交指令",
-    send: async (values, commandId) => {
+    send: async (values, requestId) => {
+      const taskId = assigning ? values.task_id : task.id;
+      const version = assigning ? 1 : task.version + 1;
       const {project: current, snapshot} = await readWorkspaceProject(project.id);
+      const previous = snapshot?.commands?.find(command => command.id === requestId && command.project === project.id &&
+        command.worker === employee.id && command.task_id === taskId && command.task_version === version &&
+        command.task_action === action && command.text === values.instruction + "\n\n验收条件\n" + values.acceptance);
+      if (previous) return previous;
+      if (workspace.projectId !== project.id || workspace.departmentId !== department.id) {
+        throw new Error("当前部门已变化，请回到原员工卡。");
+      }
       const targetDepartment = current.departments.find(item => item.id === department.id);
       const target = targetDepartment?.employees.find(item => item.id === employee.id);
-      const text = values.instruction + "\n\n验收条件\n" + values.acceptance;
-      const previous = snapshot?.commands?.find(command => command.id === commandId &&
-        command.project === project.id && command.worker === employee.id && command.text === text);
-      if (previous) return previous;
-      if (workspace.projectId !== project.id || workspace.departmentId !== department.id ||
-          !target || target.task?.id !== employee.task.id || !canCorrectWorker(current, targetDepartment, target) ||
-          target.worker.task !== employee.worker.task) {
+      if (!target || !canCorrectWorker(current, targetDepartment, target)) {
         throw new Error("岗位或收件箱状态已变化，请核对当前员工卡。");
       }
-      return request("/api/commands", {project: project.id, worker: employee.id, text, command_id: commandId});
+      return request("/api/aams/workers/tasks", {
+        request_id: requestId, project: project.id, department: department.id, agent: employee.id,
+        ...values, task_id: taskId, expected_version: version - 1, action,
+      });
     },
-    done: () => {
-      workspaceMessage("已加入本人收件箱，领取和回报在员工卡查看。");
+    done: data => {
+      workspaceMessage("已加入本人收件箱 · " + data.task_id + " v" + data.task_version + "。领取和回报在员工卡查看。");
       void refreshWorkspaceProject(true);
     },
   });
@@ -1364,12 +1413,26 @@ function editWorkspaceContinuation(change, delivery) {
   });
 }
 
-async function openWorkspaceAttachment(changeId, reference) {
+function editWorkspaceAssignmentRetry(project, change, delivery) {
+  showWorkspaceDialog("请原岗位重新提交分派", {
+    context: delivery.agent + " · 原轮次 #" + delivery.run_id + " · v" + change.version,
+    submitText: "确认请原岗位重交",
+    send: () => request("/api/aams/changes/retry-assignment", {
+      id: change.id, project: project.id, root_id: change.parent_id || change.id, agent: delivery.agent,
+      expected_version: change.version, after_run: delivery.run_id,
+    }),
+    done: () => { void refreshWorkspaceProject(true); },
+  });
+}
+
+async function openWorkspaceAttachment(changeId, reference, historical = false) {
   const current = showWorkspaceDialog("现场证据", {context: reference});
   const content = $("workspace-dialog-content");
   content.append(el("p", "", "正在读取证据…"));
   try {
-    const data = await request("/api/aams/attachment?" + new URLSearchParams({change_id: changeId, ref: reference}));
+    const query = new URLSearchParams({change_id: changeId, ref: reference});
+    if (historical) query.set("history", "1");
+    const data = await request("/api/aams/attachment?" + query);
     if (workspace.dialog === current) content.replaceChildren(el("pre", "workspace-attachment", JSON.stringify(data, null, 2)));
   } catch (error) {
     if (!obsolete(error) && workspace.dialog === current) content.replaceChildren(el("p", "", "证据暂不可读。请核对本机记录。"));

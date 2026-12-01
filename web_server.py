@@ -194,15 +194,15 @@ class Handler(BaseHTTPRequestHandler):
             if not self._validate(authenticated=True):
                 return
             try:
-                params=parse_qs(parts.query,strict_parsing=True,keep_blank_values=True,max_num_fields=2)
+                params=parse_qs(parts.query,strict_parsing=True,keep_blank_values=True,max_num_fields=3)
                 if any(len(v)!=1 for v in params.values()):
                     raise ValueError("参数重复")
                 if parts.path=="/api/aams/projects" and not params:
                     result=self.server.projects.projects()
                 elif parts.path=="/api/aams/project" and set(params)=={"project"}:
                     result=self.server.projects.view(params["project"][0])
-                elif parts.path=="/api/aams/attachment" and set(params)=={"change_id","ref"}:
-                    result=self.server.projects.attachment(params["change_id"][0],params["ref"][0])
+                elif parts.path=="/api/aams/attachment" and set(params)-{"history"}=={"change_id","ref"} and params.get("history",["1"])==["1"]:
+                    result=self.server.projects.attachment(params["change_id"][0],params["ref"][0],history="history" in params)
                 else:
                     raise ValueError("项目查询参数不完整")
                 self._reply(200,result)
@@ -315,10 +315,12 @@ class Handler(BaseHTTPRequestHandler):
                      "/api/aams/employees":registry.employee,"/api/aams/changes":registry.issue,
                      "/api/aams/delegations":registry.issue_delegation,"/api/aams/delegations/pause":registry.pause_delegations,
                      "/api/aams/changes/continue":registry.continue_change,"/api/aams/departments/pause":registry.pause,
+                     "/api/aams/changes/retry-assignment":registry.retry_assignment,
+                     "/api/aams/workers/tasks":registry.issue_worker_task,
                      "/api/aams/roster/import":registry.configure,"/api/aams/reviews":registry.review}
             if self.path in actions:
                 try:
-                    if self.path in ("/api/aams/changes","/api/aams/changes/continue","/api/aams/departments/pause",
+                    if self.path in ("/api/aams/changes","/api/aams/changes/continue","/api/aams/changes/retry-assignment","/api/aams/departments/pause",
                                      "/api/aams/delegations","/api/aams/delegations/pause") and registry.loop is None:
                         self._reply(403,{"error":"当前入口仅观察，请使用本机操作看板"})
                         return
@@ -410,7 +412,7 @@ class Handler(BaseHTTPRequestHandler):
     do_PATCH = do_PUT
 
 
-def create_server(path, host="127.0.0.1", port=8765, token=None, source=None, codex_cli=None, owned_factory=None, loop_probe=None, control=None, open_browser=False, order_loop=None, evidence_root=None, project_loop=None, project_evidence_root=None, delegation_evidence_root=None):
+def create_server(path, host="127.0.0.1", port=8765, token=None, source=None, codex_cli=None, owned_factory=None, loop_probe=None, control=None, open_browser=False, order_loop=None, evidence_root=None, project_loop=None, project_evidence_root=None, delegation_evidence_root=None, project_options=None):
     if host != "127.0.0.1":
         raise ValueError("only 127.0.0.1 loopback binding is permitted")
     if type(port) is not int or not 0 <= port <= 65535:
@@ -448,16 +450,18 @@ def create_server(path, host="127.0.0.1", port=8765, token=None, source=None, co
             server.server_close()
             raise
     server.orders = None
-    server.projects=ProjectBoard(path,project_loop,project_evidence_root,delegation_evidence_root)
-    server.projects.start()
-    server.evidence = EvidenceLibrary(evidence_root)
-    if order_loop is not None:
-        try:
+    try:
+        server.projects=ProjectBoard(path,project_loop,project_evidence_root,delegation_evidence_root,**(project_options or {}))
+        server.projects.start()
+        server.evidence = EvidenceLibrary(evidence_root)
+        if order_loop is not None:
             server.orders = OrderBoard(path, order_loop)
             server.orders.start()
-        except Exception:
-            server.server_close()
-            raise
+    except Exception:
+        if server.owned is not None:
+            server.owned.close()
+        server.server_close()
+        raise
     return server
 
 
@@ -497,6 +501,18 @@ def configured_project_loop(control, dashboard_port):
     return ProjectLoop(home=home, port=hub_port)
 
 
+def configured_project_options():
+    mapping = os.environ.get("AAMS_TASK_EVIDENCE_MAP")
+    return {
+        "history_db": os.environ.get("AAMS_PROJECT_HISTORY_DB"),
+        "history_project": os.environ.get("AAMS_PROJECT_HISTORY_PROJECT"),
+        "history_evidence_root": os.environ.get("AAMS_PROJECT_HISTORY_EVIDENCE_ROOT"),
+        "task_evidence_root": os.environ.get("AAMS_TASK_EVIDENCE_ROOT"),
+        "task_evidence_paths": json.loads(Path(mapping).read_text(encoding="utf-8-sig")) if mapping else None,
+        "legacy_event_db": os.environ.get("AAMS_LEGACY_EVENT_DB"),
+    }
+
+
 def serve(path, host="127.0.0.1", port=8765, source=None, codex_cli=None, open_browser=False):
     release_mode = os.environ.get("AAMS_WINDOWS_RELEASE") == "1"
     control = None if release_mode else loop_control.configured()
@@ -510,7 +526,8 @@ def serve(path, host="127.0.0.1", port=8765, source=None, codex_cli=None, open_b
                            control=control, open_browser=open_browser, order_loop=LocalLoop() if control else None,
                            project_loop=project_loop,project_evidence_root=os.environ.get("AAMS_PROJECT_EVIDENCE_ROOT"),
                            delegation_evidence_root=os.environ.get("AAMS_DELEGATION_EVIDENCE_ROOT"),
-                           evidence_root=os.environ.get("AAMS_EVIDENCE_ROOT") if control else None)
+                           evidence_root=os.environ.get("AAMS_EVIDENCE_ROOT") if control else None,
+                           project_options=configured_project_options())
     url = "http://" + server.launch_host + "/"
     print("Local dashboard: " + url, flush=True)
     print("Session access key (manual fallback only; valid during this process run; do not share): " + server.access_token, flush=True)
