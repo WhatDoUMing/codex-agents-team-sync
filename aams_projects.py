@@ -485,9 +485,12 @@ class ProjectBoard:
         if path:
             from aams_evidence import is_link
             self._check_task_root(db, project, task_id, path)
-            if path.resolve() != path or is_link(path / "field"):
+            if path.resolve() != path:
                 raise ValueError("任务实录目录不能通过链接改写")
-            (path / "field").mkdir(parents=True, exist_ok=True)
+            field = path / "field"
+            field.mkdir(parents=True, exist_ok=True)
+            if path.resolve(strict=True) != path or is_link(field):
+                raise ValueError("任务实录目录不能通过链接改写")
         return path
 
     def pause_delegations(self, project, paused):

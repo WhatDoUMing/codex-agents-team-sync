@@ -234,9 +234,9 @@ async function checkLiveCards(focused){
  pass("employee card binds declared identity and actual task while observe, cross-project, unpolled and demo cards stay unavailable");
 
  await evaluate("window.__liveCardPosts=[];window.__liveCardFetch=window.fetch;window.__loseCardReply=true;"+
-  "window.fetch=async(...args)=>{const p=String(args[0]),opt=args[1];if(opt?.method==='POST'&&['/api/commands','/api/aams/changes'].includes(p)){"+
+  "window.fetch=async(...args)=>{const p=String(args[0]),opt=args[1];if(opt?.method==='POST'&&['/api/aams/workers/tasks','/api/aams/changes'].includes(p)){"+
   "window.__liveCardPosts.push([p,JSON.parse(opt.body)]);const response=await window.__liveCardFetch(...args);"+
-  "if(p==='/api/commands'&&window.__loseCardReply){window.__loseCardReply=false;throw new Error('隔离首次应答丢失');}return response;}"+
+  "if(p==='/api/aams/workers/tasks'&&window.__loseCardReply){window.__loseCardReply=false;throw new Error('隔离首次应答丢失');}return response;}"+
   "return window.__liveCardFetch(...args)}");
  await click(correct(owner));
  const details={instruction:"记录隔离状态并回报",acceptance:"可查询同一命令的本人领取和回报"};
@@ -246,10 +246,13 @@ async function checkLiveCards(focused){
  await wait("!$('workspace-dialog').open","retry reconciles the same existing command");
  const recorded=await evaluate("window.__liveCardPosts");
  assert.equal(recorded.length,1);
- assert.equal(recorded[0][0],"/api/commands");
+ assert.equal(recorded[0][0],"/api/aams/workers/tasks");
  assert.equal(recorded[0][1].project,"native-cards");
- assert.equal(recorded[0][1].worker,"card-owner");
- const commandId=recorded[0][1].command_id;
+ assert.equal(recorded[0][1].agent,"card-owner");
+ const taskId=recorded[0][1].task_id;
+ const commandId=recorded[0][1].request_id;
+ assert.equal(taskId,"registered-card-owner");
+ assert.equal(recorded[0][1].expected_version,0);
  await wait(text(owner)+".includes('已排队') && !"+text(owner)+".includes('已领取')","discovery has no execution claim");
  phase("claim");
  await wait(text(owner)+".includes('已领取') && !"+text(owner)+".includes('已回报')","independent process consumes same command");
@@ -277,6 +280,8 @@ async function checkLiveCards(focused){
   "new command is queued while the previous command remains completed");
  const next=await evaluate(readWorker+".latest");
  assert.equal(next.claimant,null);
+ assert.equal(next.task_id,taskId);
+ assert.equal(next.task_version,2);
  const receiptSummary=await evaluate("Object.fromEntries([...document.querySelectorAll("+
   JSON.stringify(owner+" .work-receipts > div")+")].map(row=>[row.firstChild.textContent,row.querySelector('strong').textContent]))");
  assert.equal(receiptSummary["最新指令"],"已排队");
@@ -285,15 +290,32 @@ async function checkLiveCards(focused){
  if(!await evaluate("document.querySelector("+JSON.stringify(owner+" details")+").open")) await click(owner+" summary");
  const receiptDetails=await evaluate("Object.fromEntries([...document.querySelectorAll("+
   JSON.stringify(owner+" details .employee-facts > div")+")].map(row=>[row.firstChild.textContent,row.lastChild.textContent]))");
- assert.equal(receiptDetails["本次指令"],next.id+" · 已排队");
- assert.equal(receiptDetails["上次领取"].split(" · ")[0],commandId);
- assert.equal(receiptDetails["上次回报"].split(" · ")[0],commandId);
+ assert.equal(receiptDetails["本次指令"],taskId+" · v2 · "+next.id+" · 已排队");
+ assert.equal(receiptDetails["上次领取"].split(" · ").slice(0,3).join(" · "),taskId+" · v1 · "+commandId);
+ assert.equal(receiptDetails["上次回报"].split(" · ").slice(0,3).join(" · "),taskId+" · v1 · "+commandId);
  assert.equal(receiptDetails["回报内容"],"Independent consumer recorded the fixture status");
  await workspaceScreenshot("native-live-card-two-commands.png",1280,900);
  pass("a newer queued command has no current receipt and the earlier claim and result retain their original command ID");
  const receiptOrdering={current:{id:next.id,state:next.state,claimant:next.claimant},previous:{id:commandId,
   claim:receiptDetails["上次领取"],receipt:receiptDetails["上次回报"],result:receiptDetails["回报内容"]},summary:receiptSummary};
  if(focused) return receiptOrdering;
+
+ phase("claim");
+ await wait(readWorker+".currentTask.version===2","same cooperative worker claims v2");
+ phase("report");
+ await wait(readWorker+".latest.state==='completed'","same cooperative worker reports v2");
+ phase("poll");
+ await click('[data-workspace-action="collaboration:card-owner:assign"]');
+ await workspaceForm({task_id:"card-next-task",instruction:"核对下一工单",acceptance:"记录自己的新编号"});
+ await wait(readWorker+".latest.task_id==='card-next-task' && "+readWorker+".currentTask.version===2",
+  "queued assignment keeps previously claimed task visible");
+ phase("claim");
+ await wait(readWorker+".currentTask?.id==='card-next-task' && "+readWorker+".currentTask?.version===1",
+  "same worker claims the new task at v1");
+ phase("report");
+ await wait(readWorker+".latest.state==='completed' && "+text(owner)+".includes('card-next-task') && "+
+  text(owner)+".includes('registered-card-owner · v2')","new result and old task history are independently visible");
+ pass("same cooperative worker claims a second task at v1 and keeps earlier task versions and results");
 
  phase("offline");
  await wait(disabled(owner)+" && "+text(owner)+".includes('心跳 / 租约已过期')","one stale owner is no longer a correction target");

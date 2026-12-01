@@ -1336,13 +1336,25 @@ function editWorkspaceWorker(project, department, employee, action = "correct") 
     context: [project.name, department.name, employee.name, ...(assigning ? [] : [task.id, "当前 v" + task.version])].join(" / "),
     fields,
     submitText: "提交指令",
-    send: (values, requestId) => {
+    send: async (values, requestId) => {
+      const taskId = assigning ? values.task_id : task.id;
+      const version = assigning ? 1 : task.version + 1;
+      const {project: current, snapshot} = await readWorkspaceProject(project.id);
+      const previous = snapshot?.commands?.find(command => command.id === requestId && command.project === project.id &&
+        command.worker === employee.id && command.task_id === taskId && command.task_version === version &&
+        command.task_action === action && command.text === values.instruction + "\n\n验收条件\n" + values.acceptance);
+      if (previous) return previous;
       if (workspace.projectId !== project.id || workspace.departmentId !== department.id) {
         throw new Error("当前部门已变化，请回到原员工卡。");
       }
+      const targetDepartment = current.departments.find(item => item.id === department.id);
+      const target = targetDepartment?.employees.find(item => item.id === employee.id);
+      if (!target || !canCorrectWorker(current, targetDepartment, target)) {
+        throw new Error("岗位或收件箱状态已变化，请核对当前员工卡。");
+      }
       return request("/api/aams/workers/tasks", {
         request_id: requestId, project: project.id, department: department.id, agent: employee.id,
-        ...values, task_id: assigning ? values.task_id : task.id, expected_version: assigning ? 0 : task.version, action,
+        ...values, task_id: taskId, expected_version: version - 1, action,
       });
     },
     done: data => {
