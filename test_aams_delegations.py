@@ -1,10 +1,14 @@
+from contextlib import closing
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 
+from aams_orders import EVENT_BINDING_CONFLICT
 from aams_projects import ProjectBoard
 from cas_loop_flow import Conflict
+import sync
 from test_aams_projects import ProjectFixture
 
 
@@ -202,6 +206,99 @@ class DelegationTests(unittest.TestCase):
         self.finish(4, f"APPLIED_RESULT | Bound to the actual v1 dispatch | {published}")
         publisher = self.delegation()["children"][0]["children"][1]
         self.assertEqual((publisher["version"], publisher["state"]), (1, "reported"))
+
+    def test_mapped_task_recovers_exact_pre_mapping_event_behind_current_revision(self):
+        self.choose()
+        ref, _ = self.record(3, candidate="a"*40)
+        self.finish(3, f"APPLIED_RESULT | Prior result | {ref}")
+        self.board.tick()
+        rollover = "11111111-0000-0000-0000-000000000004"
+        claimed = "2026-11-26T10:00:00Z"
+        self.f.put("runs", 4, {"id": 4, "agent": "publish", "rule": "Route publish", "rules_version": 1,
+                                "state": "claimed", "claimed_at": claimed, "session": rollover})
+        self.board.tick()
+        first_dispatch = self.f.sent[3]
+        original = self.detail(4)
+        original_ref = original["evidence_file"]
+        self.assertNotIn("evidence_root", original)
+        self.assertNotIn("evidence_binding", original)
+        snapshot = self.root / "before-mapping.sqlite3"
+        with sync.connect(self.f.database, readonly=True) as source, closing(sqlite3.connect(snapshot)) as target:
+            source.backup(target)
+        snapshot_contents = snapshot.read_bytes()
+
+        with sync.connect(self.f.database) as db:
+            db.execute("UPDATE aams_changes SET context=json_set(context,'$.evidence_root',?) WHERE id='parent'",
+                       (str(self.root),))
+            db.execute("UPDATE aams_dispatch SET state='unverified',note=? WHERE token=?",
+                       (EVENT_BINDING_CONFLICT, first_dispatch["id"]))
+        self.board.issue("correct-publish", "tp", "release", "person", "publish", original["task_id"], 1,
+                         "Revised publishing scope", "Verify v2 independently", original["change_id"])
+        self.board = ProjectBoard(self.f.database, self.f.loop, self.root, legacy_event_db=snapshot)
+        self.assertEqual(snapshot.read_bytes(), snapshot_contents)
+        self.board = ProjectBoard(self.f.database, self.f.loop, self.root)
+
+        event = {**first_dispatch, "id": 4, "key": first_dispatch["id"], "source": "local", "routed": '["Route publish"]'}
+        for key, value in [("version", 2), ("root_task_id", "another-job"), ("instruction", "Different order"),
+                           ("evidence_file", original_ref.replace("field/", "field/../field/"))]:
+            with self.subTest(legacy_field=key):
+                alter = json.dumps({**original, key: value}, ensure_ascii=False, separators=(",", ":"))
+                self.f.put("events", 4, {**event, "detail": alter})
+                self.board.pause("tp", "release", True)
+                self.board.tick()
+                publisher = self.delegation()["children"][0]["children"][1]
+                self.assertEqual(publisher["state"], "unverified")
+                self.assertEqual(len(self.f.sent), 4)
+        self.f.put("events", 4, event)
+        self.board.pause("tp", "release", False)
+        self.board.tick()
+        _, publisher, audit, revision = self.delegation()["children"][0]["children"]
+        self.assertFalse(publisher["current"])
+        delivery, = publisher["deliveries"]
+        self.assertEqual((delivery["state"], delivery["run_id"], delivery["claimed_at"], delivery["session"]),
+                         ("running", 4, claimed, rollover))
+        self.assertEqual((audit["state"], audit["version"], revision["state"], revision["version"]), ("waiting", 1, "ready", 2))
+        self.assertEqual(len(self.f.sent), 4)
+
+        pr = "https://github.com/example/fixture/pull/3"
+        old_ref, _ = self.record(4, candidate="a"*40, commit="b"*40, pr=pr)
+        self.assertEqual(old_ref, original_ref)
+        self.finish(4, f"APPLIED_RESULT | Actual old result | {old_ref}")
+        self.board.tick()
+        _, publisher, audit, revision = self.delegation()["children"][0]["children"]
+        self.assertEqual((publisher["state"], audit["state"], revision["version"]), ("reported", "waiting", 2))
+        self.assertEqual(self.board.attachment(original["change_id"], old_ref)["pr"], pr)
+        self.assertEqual(len(self.f.sent), 5)
+        current_event = self.f.sent[-1]
+        current = self.detail(5)
+        self.assertEqual(current["evidence_binding"]["version"], 2)
+        self.assertEqual(Path(current["evidence_root"]), self.root)
+        current.pop("evidence_root")
+        current.pop("evidence_binding")
+        self.f.put("events", 5, {**current_event, "id": 5, "key": current_event["id"], "source": "local",
+                                 "routed": '["Route publish"]', "detail": json.dumps(current, ensure_ascii=False, separators=(",", ":"))})
+        self.board.tick()
+        _, publisher, audit, revision = self.delegation()["children"][0]["children"]
+        self.assertEqual((publisher["state"], audit["state"], revision["state"]), ("reported", "waiting", "unverified"))
+
+    def test_initial_mapping_keeps_dispatched_event_if_original_post_reply_was_lost(self):
+        self.issue()
+        self.board.tick()
+        self.finish(1, "DEPARTMENT release | First assignment")
+        self.board.tick()
+        self.finish(2, 'STAFF | [["pixels","Check the fixture"]]')
+        self.f.lose_reply = True
+        self.board.tick()
+        original = self.detail(3)
+        self.assertNotIn("evidence_root", original)
+        before = self.delegation()["children"][0]["children"][0]["deliveries"][0]
+        self.assertEqual((before["state"], before["event_id"]), ("sending", None))
+        self.board = ProjectBoard(self.f.database, self.f.loop, self.root,
+                                  task_evidence_paths={"tp": {"delivery-task": str(self.root)}})
+        self.board.tick()
+        current = self.delegation()["children"][0]["children"][0]["deliveries"][0]
+        self.assertEqual((current["state"], current["event_id"], current["run_id"]), ("queued", 3, 3))
+        self.assertEqual(len(self.f.sent), 3)
 
     def test_invalid_staff_order_does_not_persist_any_partial_subtask(self):
         self.choose([["pixels", "Measure"], ["audit", "Review without a PR"]])

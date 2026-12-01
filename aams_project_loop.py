@@ -100,7 +100,7 @@ class ProjectLoop(LocalLoop):
                           assigned_run_id=row["assigned_run_id"])
             if row["scope"] == EMPLOYEE_DELEGATION:
                 detail["evidence_file"] = delegation_evidence(row)
-                if row.get("evidence_root"):
+                if row.get("evidence_root") and not row.get("legacy_task_event"):
                     detail["evidence_root"] = row["evidence_root"]
                     detail["evidence_binding"] = {key: detail[key] for key in
                         ("project", "root_id", "root_task_id", "change_id", "task_id", "version")}

@@ -12,7 +12,7 @@ from threading import Event, Lock, Thread
 import time
 
 import sync
-from aams_orders import PENDING
+from aams_orders import EVENT_BINDING_CONFLICT, PENDING
 from aams_project_loop import (
     DELEGATION_SCOPES, DEPARTMENT_DELEGATION, EMPLOYEE_DELEGATION,
     PROJECT_DELEGATION, ProjectLoop, assignment_stage, delegation_evidence, instant,
@@ -55,11 +55,18 @@ ADDITIONS = {
     "aams_changes": {"parent_id": "TEXT", "assigned_run_id": "INTEGER", "predecessor_id": "TEXT", "context": "TEXT",
                      "revises_id": "TEXT"},
     "aams_dispatch": {"session": "TEXT", "rules_version": "INTEGER", "decision_session": "TEXT", "proof": "TEXT",
-                      "assignment_retry": "TEXT", "prerequisite_token": "TEXT"},
+                      "assignment_retry": "TEXT", "prerequisite_token": "TEXT",
+                      "legacy_task_event": "INTEGER NOT NULL DEFAULT 0"},
 }
 PROOF_KINDS = ("result", "pr", "review")
 PR = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/[1-9]\d*")
 SHA = re.compile("[a-fA-F0-9]{7,64}")
+TASK_EVENT_BINDING = """SELECT d.token,d.event_id,d.run_id,d.stage,d.agent,d.bound_task,d.event_type,d.rule,
+    c.id,c.project,c.department,c.target,c.task_id,c.version,c.instruction,c.acceptance,c.roster,
+    c.parent_id,c.assigned_run_id,c.predecessor_id,c.context
+    FROM aams_dispatch d JOIN aams_changes c ON c.id=d.change_id
+    JOIN aams_changes root ON root.id=json_extract(c.context,'$.root_id')
+    WHERE c.scope=? AND d.event_id IS NOT NULL """
 
 
 def required(db, sql, args, message):
@@ -83,7 +90,8 @@ def bound_route(event_type,rule):
 
 class ProjectBoard:
     def __init__(self,path,loop=None,evidence_root=None,delegation_evidence_root=None,*,task_evidence_root=None,
-                 task_evidence_paths=None,history_db=None,history_project=None,history_evidence_root=None,readonly=False):
+                 task_evidence_paths=None,history_db=None,history_project=None,history_evidence_root=None,
+                 legacy_event_db=None,readonly=False):
         self.path,self.loop=Path(path).resolve(),loop
         self.evidence_root=Path(evidence_root).resolve() if evidence_root else None
         self.delegation_evidence_root=Path(delegation_evidence_root).resolve() if delegation_evidence_root else self.evidence_root
@@ -132,10 +140,33 @@ class ProjectBoard:
             db.execute("CREATE INDEX IF NOT EXISTS idx_aams_changes_parent ON aams_changes(parent_id)")
             for (project, task_id), path_value in self.task_evidence_paths.items():
                 self._check_task_root(db, project, task_id, path_value)
+                db.execute("""UPDATE aams_dispatch SET legacy_task_event=1 WHERE token IN (
+                    SELECT d.token FROM aams_dispatch d JOIN aams_changes c ON c.id=d.change_id
+                    JOIN aams_changes root ON root.id=json_extract(c.context,'$.root_id')
+                    WHERE c.scope=? AND root.project=? AND root.task_id=? AND json_type(root.context,'$.evidence_root') IS NULL
+                    AND (d.event_id IS NOT NULL OR (d.state IN ('sending','reconciling') AND d.retry_at IS NOT NULL)))""",
+                           (EMPLOYEE_DELEGATION, project, task_id))
                 db.execute("""UPDATE aams_changes SET context=json_set(context,'$.evidence_root',?)
                               WHERE project=? AND scope=? AND task_id=?
                               AND json_extract(context,'$.evidence_root') IS NULL""",
                            (str(path_value), project, PROJECT_DELEGATION, task_id))
+            if legacy_event_db:
+                self._import_legacy_task_events(db, Path(legacy_event_db))
+
+    def _import_legacy_task_events(self, db, snapshot):
+        if self.path.samefile(snapshot):
+            raise ValueError("迁移前事件备份须与当前主库分开")
+        with sync.connect(snapshot,readonly=True) as saved:
+            saved.execute("BEGIN")
+            if saved.execute("PRAGMA application_id").fetchone()[0] != sync.APP_ID:
+                raise ValueError("迁移前事件备份需要 AAMS 主库格式")
+            old = {tuple(row) for row in saved.execute(TASK_EVENT_BINDING +
+                "AND json_type(root.context,'$.evidence_root') IS NULL", (EMPLOYEE_DELEGATION,))}
+        eligible = db.execute(TASK_EVENT_BINDING + """
+            AND d.legacy_task_event=0 AND json_type(root.context,'$.evidence_root')='text'
+            AND json_type(root.context,'$.task_evidence_bound') IS NULL""", (EMPLOYEE_DELEGATION,)).fetchall()
+        db.executemany("UPDATE aams_dispatch SET legacy_task_event=1 WHERE token=?",
+                       ((row["token"],) for row in eligible if tuple(row) in old))
 
     def start(self):
         if self.loop is not None:
@@ -834,16 +865,19 @@ class ProjectBoard:
                     LEFT JOIN aams_dispatch previous ON previous.token=COALESCE(d.prerequisite_token,
                          (SELECT pd.token FROM aams_dispatch pd WHERE pd.change_id=latest.id AND pd.state='reported'
                           ORDER BY pd.rowid DESC LIMIT 1))
-                    WHERE d.state IN (?,?,?,?,?,?,?,'reconciling') ORDER BY c.created,d.rowid""",PENDING).fetchall()
+                    WHERE d.state IN (?,?,?,?,?,?,?,'reconciling')
+                       OR (d.state='unverified' AND d.legacy_task_event=1 AND d.note=?)
+                    ORDER BY c.created,d.rowid""",(*PENDING, EVENT_BINDING_CONFLICT)).fetchall()
             for source in rows:
                 row=dict(source)
                 try:
                     self._advance(row)
                 except Conflict as exc:
-                    self._save(row,{"state":"unverified","note":str(exc)})
+                    if row["state"]!="unverified" or row["note"]!=str(exc):
+                        self._save(row,{"state":"unverified","note":str(exc)})
                 except (OSError,ValueError,KeyError,TypeError,http.client.HTTPException,sqlite3.Error):
                     note="等待 Loop 岗位恢复" if row["state"]=="ready" else "原事件待核对，保留已知回执"
-                    if row["note"]!=note:
+                    if row["state"]!="unverified" and row["note"]!=note:
                         self._save(row,{"note":note})
 
     def _record_path(self,ref,root):

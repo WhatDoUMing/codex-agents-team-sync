@@ -20,6 +20,7 @@ ROLES = {
     "worker": ("tp.aams.playtest", "AAMS·潮核试玩复测", "tp-playtest"),
 }
 PENDING = ("ready", "sending", "queued", "claimed", "running", "unknown", "decision")
+EVENT_BINDING_CONFLICT = "Loop 事件的岗位、任务或指令与本地记录冲突"
 
 def role_for(stage):
     return ROLES["worker"] if stage.startswith("report-") else ROLES[stage]
@@ -138,8 +139,8 @@ class LocalLoop:
                 return None
             event, = found
             expected = self.event(row)
-            if any(event.get(k) != expected[k] for k in ("type", "subject", "detail")):
-                raise Conflict("Loop 事件的岗位、任务或指令与本地记录冲突")
+            if any(event.get(k) != expected[k] for k in ("type", "subject", "summary", "detail")):
+                raise Conflict(EVENT_BINDING_CONFLICT)
             event_id = event["id"]
             if type(event_id) is not int or event_id < 1 or row["event_id"] not in (None, event_id):
                 raise Conflict("Loop 事件号与已保存回执冲突")

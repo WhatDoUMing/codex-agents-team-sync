@@ -509,6 +509,7 @@ def configured_project_options():
         "history_evidence_root": os.environ.get("AAMS_PROJECT_HISTORY_EVIDENCE_ROOT"),
         "task_evidence_root": os.environ.get("AAMS_TASK_EVIDENCE_ROOT"),
         "task_evidence_paths": json.loads(Path(mapping).read_text(encoding="utf-8-sig")) if mapping else None,
+        "legacy_event_db": os.environ.get("AAMS_LEGACY_EVENT_DB"),
     }
 
 
