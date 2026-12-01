@@ -156,6 +156,53 @@ class DelegationTests(unittest.TestCase):
         self.assertFalse(department["children"])
         self.assertEqual(len(self.f.sent), 2)
 
+    def test_personal_correction_revises_one_current_employee_and_keeps_existing_run(self):
+        self.choose()
+        original, publish, audit = self.delegation()["children"][0]["children"]
+        command = ("correct-pixels", "tp", "release", "person", "pixels", original["task_id"], 1,
+                   "Also verify stopping", "Include both headings", original["id"])
+        self.assertEqual(self.board.issue(*command), {"id": "correct-pixels", "version": 2})
+        self.assertEqual(self.board.issue(*command), {"id": "correct-pixels", "version": 2})
+        with self.assertRaises(Conflict):
+            self.board.issue("stale", *command[1:])
+        self.finish(3, "APPLIED | Started the original version | field/original.json")
+        self.board.tick()
+        correction = self.detail(4)
+        self.assertEqual((correction["agent"], correction["task_id"], correction["version"],
+                          correction["root_id"], correction["corrects_change_id"]),
+                         ("pixels", original["task_id"], 2, "parent", original["id"]))
+        old, retained_publish, retained_audit, revised = self.delegation()["children"][0]["children"]
+        self.assertEqual((old["deliveries"][0]["state"], old["deliveries"][0]["run_id"]), ("applied", 3))
+        self.assertFalse(old["current"])
+        self.assertEqual((retained_publish, retained_audit), (publish, audit))
+        self.assertEqual((revised["version"], revised["current"]), (2, True))
+        pixels = next(item for dep in self.board.view("tp")["departments"]
+                      for item in dep["employees"] if item["id"] == "pixels")
+        self.assertEqual((pixels["task"]["change_id"], pixels["task"]["version"]), ("correct-pixels", 2))
+        ref, _ = self.record(4, candidate="a"*40)
+        self.finish(4, f"APPLIED_RESULT | v2 verified | {ref}")
+        self.board.tick()
+        self.assertEqual((self.detail(5)["previous"]["id"], self.detail(5)["version"]), ("correct-pixels", 1))
+        self.assertEqual(self.board.attachment("correct-pixels", ref)["version"], 2)
+
+    def test_in_flight_sibling_keeps_actual_predecessor_receipt(self):
+        self.choose()
+        original = self.delegation()["children"][0]["children"][0]
+        ref, _ = self.record(3, candidate="a"*40)
+        self.finish(3, f"APPLIED_RESULT | v1 verified | {ref}")
+        self.board.tick()
+        self.assertEqual(self.detail(4)["previous"]["id"], original["id"])
+        self.board.issue("correct-pixels", "tp", "release", "person", "pixels", original["task_id"], 1,
+                         "Independent v2 check", "Document the result", original["id"])
+        self.board.tick()
+        new_ref, _ = self.record(5, candidate="b"*40)
+        self.finish(5, f"APPLIED_RESULT | v2 verified | {new_ref}")
+        sha, pr = "c"*40, "https://github.com/example/private/pull/3"
+        published, _ = self.record(4, candidate="a"*40, commit=sha, pr=pr)
+        self.finish(4, f"APPLIED_RESULT | Bound to the actual v1 dispatch | {published}")
+        publisher = self.delegation()["children"][0]["children"][1]
+        self.assertEqual((publisher["version"], publisher["state"]), (1, "reported"))
+
     def test_invalid_staff_order_does_not_persist_any_partial_subtask(self):
         self.choose([["pixels", "Measure"], ["audit", "Review without a PR"]])
         department = self.delegation()["children"][0]

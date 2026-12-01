@@ -100,8 +100,12 @@ class ProjectLoop(LocalLoop):
                           assigned_run_id=row["assigned_run_id"])
             if row["scope"] == EMPLOYEE_DELEGATION:
                 detail["evidence_file"] = delegation_evidence(row)
+                if row.get("evidence_root"):
+                    detail["evidence_root"] = row["evidence_root"]
+                    detail["evidence_binding"] = {key: detail[key] for key in
+                        ("project", "root_id", "root_task_id", "change_id", "task_id", "version")}
             if row["previous_proof"]:
-                detail["previous"] = {"id": row["predecessor_id"], "receipt": row["previous_result"],
+                detail["previous"] = {"id": row["previous_change"], "receipt": row["previous_result"],
                                       "evidence_file": row["previous_ref"], "task_id": row["previous_task"],
                                       **json.loads(row["previous_proof"])}
             if stage == "assign-department":
