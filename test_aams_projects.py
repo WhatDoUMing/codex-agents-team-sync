@@ -1,4 +1,6 @@
 import json
+from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -70,6 +72,78 @@ class ProjectTests(unittest.TestCase):
 
     def dept(self):
         return self.board.view("tp")["departments"][0]
+
+    def test_cancelled_decision_releases_only_the_bound_original_blocked_receipt(self):
+        for case in ("valid", "claimed", "unknown", "no_finish", "separate_session", "merged", "two_answers",
+                     "multiple_runs", "wrong_answer", "wrong_original", "closed_without_answer", "unbound_receipt"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as path:
+                fixture = ProjectFixture(Path(path))
+                board = fixture.board
+                issue = lambda request, version: board.issue(request, "tp", "combat", "person", "player", "fish", version, request, "evidence")
+                issue("original", 0)
+                board.tick()
+                token = fixture.sent[0]["id"]
+                opened, answered = "2026-11-26T10:10:00.000Z", "2026-11-26T10:11:00.000Z"
+                claimed, finished = "2026-11-26T10:12:00.000Z", "2026-11-26T10:13:00.000Z"
+                session = "11111111-0000-0000-0000-000000000007"
+                owner = {"agent": "player", "rule": "试玩", "lane": "", "session": session, "rules_version": 1}
+                receipt = f"AAMS/2 {token} BLOCKED | missing host | field/first.json"
+                if case == "unbound_receipt":
+                    receipt = receipt.replace(token, "unbound-token")
+                fixture.put("runs", 1, {**owner, "id": 1, "state": "done", "summary": receipt,
+                                         "claimed_at": "2026-11-26T10:00:00.000Z", "finished_at": opened})
+                card = {**owner, "id": 4, "run_id": 1, "kind": "ask", "source": "local", "title": "choose", "created_at": opened}
+                fixture.put("cards", 4, {**card, "state": "open"})
+                board.tick()
+                issue("revised", 1)
+                card.update(state="decided", answer_event=20, decided_at=answered)
+                if case == "closed_without_answer":
+                    card.update(state="closed", answer_event=None)
+                answer = {"id": 20, "key": "card:99" if case == "wrong_answer" else "card:4", "source": "local",
+                          "type": "card.answered", "subject": "", "routed": '["试玩"]', "received_at": answered}
+                link = {"event_id": 20, "run_id": 2}
+                pending = {**owner, "id": 2, "resume": session, "created_at": answered, "claimed_at": claimed, "state": "claimed"}
+                if case == "separate_session":
+                    pending["session"] = "different-session"
+                terminal = {**pending, "state": case if case in ("claimed", "unknown") else "cancelled", "finished_at": finished}
+                for collection, key, data in (("cards", 4, card), ("events", 20, answer), ("runs", 2, terminal), ("run_events", "2:20", link)):
+                    fixture.put(collection, key, data)
+                if case == "two_answers":
+                    fixture.put("events", 21, {**answer, "id": 21, "key": "card:4:1"})
+                if case == "merged":
+                    fixture.put("run_events", "2:21", {"event_id": 21, "run_id": 2})
+                if case == "multiple_runs":
+                    fixture.put("run_events", "3:20", {"event_id": 20, "run_id": 3})
+                    fixture.put("runs", 3, {**pending, "id": 3})
+                if case == "wrong_original":
+                    fixture.put("events", 1, {**fixture.sent[0], "id": 1, "key": token, "source": "local",
+                                              "routed": '["试玩"]', "detail": "{}"})
+                stamp = lambda value: int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
+                change = lambda table, key, row: {"table": table, "key": str(key), "row": row}
+                with closing(sqlite3.connect(fixture.hub)) as db, db:
+                    db.executescript("CREATE TABLE facts(seq INTEGER PRIMARY KEY,fact TEXT);"
+                                     "CREATE TABLE projection_refs(collection TEXT,key TEXT,seq INTEGER);")
+                    for seq, operation, time, table, key, changes in (
+                        (1, "answer", answered, "cards", "4", [change("cards", 4, card), change("events", 20, answer), change("run_events", "2:20", link)]),
+                        (2, "heartbeat" if case == "no_finish" else "finish", finished, "runs", "2",
+                         [change("runs", 2, pending), change("runs", 2, terminal)]),
+                    ):
+                        db.execute("INSERT INTO facts VALUES(?,?)", (seq, json.dumps({"version": 1, "seq": seq, "type": operation,
+                                                                                     "at": stamp(time), "changes": changes})))
+                        db.execute("INSERT INTO projection_refs VALUES(?,?,?)", (table, key, seq))
+                board.tick()
+                deliveries = {c["id"]: c["deliveries"][0] for c in board.view("tp")["departments"][0]["changes"]}
+                if case == "valid":
+                    old = deliveries["original"]
+                    self.assertEqual((old["state"], old["run_id"], old["decision_run_id"], old["evidence"]),
+                                     ("blocked", 1, 2, "field/first.json"))
+                    self.assertEqual(len(fixture.sent), 2)
+                    ProjectBoard(fixture.database, fixture.loop, fixture.root).tick()
+                    self.assertEqual(len(fixture.sent), 2)
+                else:
+                    self.assertEqual(deliveries["original"]["state"], "decision")
+                    self.assertEqual(deliveries["revised"]["state"], "ready")
+                    self.assertEqual(len(fixture.sent), 1)
 
     def test_manager_scope_and_personal_change_preserve_sibling_and_mainline(self):
         self.issue("main")

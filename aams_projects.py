@@ -762,7 +762,7 @@ class ProjectBoard:
             observed=self.loop.observe(row)
             if observed:
                 try:
-                    self._save(row,{**observed,"note":None})
+                    self._save(row,{"note":None,**observed})
                 except (Conflict, ValueError) as exc:
                     self._save(row,{**observed, "state":"unverified", "note":str(exc)})
                 return
@@ -873,7 +873,10 @@ class ProjectBoard:
                 try:
                     self._advance(row)
                 except Conflict as exc:
-                    if row["state"]!="unverified" or row["note"]!=str(exc):
+                    if row["state"] == "decision":
+                        if row["note"] != str(exc):
+                            self._save(row,{"note":str(exc)})
+                    elif row["state"]!="unverified" or row["note"]!=str(exc):
                         self._save(row,{"state":"unverified","note":str(exc)})
                 except (OSError,ValueError,KeyError,TypeError,http.client.HTTPException,sqlite3.Error):
                     note="等待 Loop 岗位恢复" if row["state"]=="ready" else "原事件待核对，保留已知回执"

@@ -1,5 +1,6 @@
 """Versioned supervisor orders on the existing AAMS dashboard and local Loop."""
 from contextlib import closing
+from datetime import datetime, timezone
 import http.client
 import json
 from pathlib import Path
@@ -68,6 +69,57 @@ def parse_receipt(row, summary):
         if row["role"] != "manager" and kind == "RESULT":
             return "reported", result, evidence
     raise Conflict("该轮回执的岗位、结果或证据字段不完整")
+
+
+def last_fact_changes(db, collection, row, operation, timestamp):
+    latest = db.execute("""SELECT ref.seq,f.fact FROM projection_refs ref LEFT JOIN facts f ON f.seq=ref.seq
+        WHERE ref.collection=? AND ref.key=? ORDER BY ref.seq DESC LIMIT 1""", (collection, str(row["id"]))).fetchone()
+    if not latest or not latest[1]:
+        return []
+    fact = json.loads(latest[1])
+    if (fact.get("version") != 1 or fact.get("seq") != latest[0] or fact.get("type") != operation
+            or type(fact.get("at")) is not int or not isinstance(fact.get("changes"), list)):
+        return []
+    time = datetime.fromtimestamp(fact["at"] / 1000, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    if time != timestamp or {"table": collection, "key": str(row["id"]), "row": row} not in fact["changes"]:
+        return []
+    return fact["changes"]
+
+
+def cancelled_followup(db, row, original, card, answer, follow, members):
+    session, done = original.get("session"), follow.get("finished_at")
+    claimed, decided = follow.get("claimed_at"), card.get("decided_at")
+    opened = card.get("created_at")
+    if (card.get("state") != "decided" or card.get("closed_at") is not None or card.get("result") is not None
+            or not isinstance(session, str) or not session or row.get("session") not in (None, session)
+            or any(value != session for value in (card.get("session"), follow.get("resume"), follow.get("session")))
+            or original.get("id") != card.get("run_id") or original.get("lane") != card.get("lane")
+            or follow.get("lane") != card.get("lane") or opened != original.get("finished_at")
+            or not all(isinstance(t, str) and t for t in (opened, claimed, decided, done))
+            or not opened <= decided == answer.get("received_at") == follow.get("created_at") <= claimed <= done
+            or members != [{"run_id": follow["id"], "event_id": answer["id"]}] or follow.get("cancel_at") is not None):
+        return False
+    try:
+        if json.loads(answer.get("paused") or "[]"):
+            return False
+        key = f"card:{card['id']}"
+        count = db.execute("""SELECT COUNT(*) FROM projections WHERE collection='events'
+            AND json_extract(data,'$.type')='card.answered'
+            AND (json_extract(data,'$.key')=? OR json_extract(data,'$.key') LIKE ?)""", (key, key + ":%")).fetchone()[0]
+        if count != 1:
+            return False
+        answered = last_fact_changes(db, "cards", card, "answer", decided)
+        if ({"table": "events", "key": str(answer["id"]), "row": answer} not in answered
+                or {"table": "run_events", "key": f"{follow['id']}:{answer['id']}", "row": members[0]} not in answered):
+            return False
+        finished = last_fact_changes(db, "runs", follow, "finish", done)
+        return any(change.get("table") == "runs" and change.get("key") == str(follow["id"])
+                   and isinstance(change.get("row"), dict) and change["row"].get("state") in ("claimed", "unknown")
+                   and all(change["row"].get(key) == follow.get(key) for key in
+                           ("id", "rule", "agent", "lane", "session", "resume", "created_at", "claimed_at", "rules_version"))
+                   for change in finished)
+    except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError, sqlite3.OperationalError):
+        return False
 
 
 class LocalLoop:
@@ -199,11 +251,12 @@ class LocalLoop:
                             configs = records("config", "key=?", [str(follow.get("rules_version"))])
                             who = configs[0]["value"].get("agents",{}).get(agent,{}) if len(configs)==1 else {}
                             fresh_asks = records("cards","json_extract(data,'$.run_id')=? AND json_extract(data,'$.kind')='ask'",[follow_id])
-                            if (card["state"]=="done" and type(follow_id) is int and follow_id!=run_id
-                                    and len(members)==1 and members[0].get("event_id")==answered
-                                    and follow.get("id")==follow_id and follow.get("rule")==rule and follow.get("agent")==agent and
-                                    who.get("worker")==local_worker and who.get("use")==self.backend and not fresh_asks and
-                                    follow.get("state")=="done" and follow.get("claimed_at") and follow.get("finished_at")
+                            same_follow = (type(follow_id) is int and follow_id != run_id
+                                           and len(members) == 1 and members[0].get("event_id") == answered
+                                           and follow.get("id") == follow_id and follow.get("rule") == rule and follow.get("agent") == agent
+                                           and who.get("worker") == local_worker and who.get("use") == self.backend and not fresh_asks)
+                            if (same_follow and card["state"]=="done" and follow.get("state")=="done"
+                                    and follow.get("claimed_at") and follow.get("finished_at")
                                     and card.get("closed_at")==follow["finished_at"] and card.get("result")==follow.get("summary")):
                                 observed["decision_run_id"] = follow_id
                                 try:
@@ -212,6 +265,17 @@ class LocalLoop:
                                                     **self.run_identity(follow,decision=True),**self.execution(follow))
                                 except Conflict:
                                     observed.update(state="unverified",result="决策续办轮次缺少同版有效回执")
+                            elif (same_follow and follow.get("state") == "cancelled"
+                                  and cancelled_followup(db, row, run, card, answer, follow, members)):
+                                try:
+                                    status, result, evidence = self.receipt(row, run.get("summary"))
+                                except Conflict:
+                                    return observed
+                                if status == "blocked":
+                                    observed.update(state=status, result=result, evidence=evidence, decision_run_id=follow_id,
+                                                    note="决策续办已取消，保留原阻塞回执", **self.run_identity(follow, decision=True))
+                                    if include_summary:
+                                        observed["formal_summary"] = run["summary"]
                 else:
                     if include_summary:
                         observed["formal_summary"] = run.get("summary")
