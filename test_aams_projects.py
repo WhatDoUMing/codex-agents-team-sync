@@ -1,6 +1,7 @@
 import json
 from contextlib import closing
 from datetime import datetime
+import hashlib
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -75,7 +76,8 @@ class ProjectTests(unittest.TestCase):
 
     def test_cancelled_decision_releases_only_the_bound_original_blocked_receipt(self):
         for case in ("valid", "claimed", "unknown", "no_finish", "separate_session", "merged", "two_answers",
-                     "multiple_runs", "wrong_answer", "wrong_original", "closed_without_answer", "unbound_receipt"):
+                     "multiple_runs", "wrong_answer", "wrong_original", "closed_without_answer", "unbound_receipt",
+                     "failed_cancel", "wrong_execution_issue", "no_prior_cancel", "unreproducible_usage"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as path:
                 fixture = ProjectFixture(Path(path))
                 board = fixture.board
@@ -102,10 +104,21 @@ class ProjectTests(unittest.TestCase):
                 answer = {"id": 20, "key": "card:99" if case == "wrong_answer" else "card:4", "source": "local",
                           "type": "card.answered", "subject": "", "routed": '["试玩"]', "received_at": answered}
                 link = {"event_id": 20, "run_id": 2}
-                pending = {**owner, "id": 2, "resume": session, "created_at": answered, "claimed_at": claimed, "state": "claimed"}
+                pending = {**owner, "id": 2, "resume": session, "created_at": answered, "claimed_at": claimed,
+                           "state": "claimed", "issued": 10, "cancel_at": "2026-11-26T10:12:30.000Z"}
                 if case == "separate_session":
                     pending["session"] = "different-session"
-                terminal = {**pending, "state": case if case in ("claimed", "unknown") else "cancelled", "finished_at": finished}
+                if case == "no_prior_cancel":
+                    pending["cancel_at"] = None
+                result = {"outcome": "cancelled", "summary": "已停止", "session": session}
+                if case == "failed_cancel":
+                    result = {"outcome": "failed", "error": "无法确认进程组退出", "summary": "已停止", "session": session}
+                if case == "unreproducible_usage":
+                    result["usage"] = {"inputTokens": 123}
+                result_digest = hashlib.sha256(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+                terminal = {**pending, "state": case if case in ("claimed", "unknown") else "cancelled", "finished_at": finished,
+                            "cancel_at": None, "issued": None, "last_issued": 9 if case == "wrong_execution_issue" else 10,
+                            "summary": "已停止", "last_result": result_digest}
                 for collection, key, data in (("cards", 4, card), ("events", 20, answer), ("runs", 2, terminal), ("run_events", "2:20", link)):
                     fixture.put(collection, key, data)
                 if case == "two_answers":
@@ -125,8 +138,8 @@ class ProjectTests(unittest.TestCase):
                                      "CREATE TABLE projection_refs(collection TEXT,key TEXT,seq INTEGER);")
                     for seq, operation, time, table, key, changes in (
                         (1, "answer", answered, "cards", "4", [change("cards", 4, card), change("events", 20, answer), change("run_events", "2:20", link)]),
-                        (2, "heartbeat" if case == "no_finish" else "finish", finished, "runs", "2",
-                         [change("runs", 2, pending), change("runs", 2, terminal)]),
+                        (2, "cancel", "2026-11-26T10:12:30.000Z", "runs", "2", [change("runs", 2, pending)]),
+                        (3, "heartbeat" if case == "no_finish" else "finish", finished, "runs", "2", [change("runs", 2, terminal)]),
                     ):
                         db.execute("INSERT INTO facts VALUES(?,?)", (seq, json.dumps({"version": 1, "seq": seq, "type": operation,
                                                                                      "at": stamp(time), "changes": changes})))

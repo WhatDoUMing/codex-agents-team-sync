@@ -1,6 +1,7 @@
 """Versioned supervisor orders on the existing AAMS dashboard and local Loop."""
 from contextlib import closing
 from datetime import datetime, timezone
+import hashlib
 import http.client
 import json
 from pathlib import Path
@@ -86,6 +87,33 @@ def last_fact_changes(db, collection, row, operation, timestamp):
     return fact["changes"]
 
 
+def confirmed_worker_stop(db, follow, session):
+    # The Hub also projects failed+cancel_at as cancelled. Its last_result hashes the original worker packet.
+    stopped = {"outcome": "cancelled", "summary": "已停止", "session": session}
+    worker_digest = hashlib.sha256(json.dumps(stopped, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    if ("issued" not in follow or follow["issued"] is not None or type(follow.get("last_issued")) is not int
+            or follow.get("summary") != stopped["summary"] or follow.get("last_result") != worker_digest):
+        return False
+    number, raw = db.execute("""SELECT ref.seq,f.fact FROM projection_refs ref JOIN facts f ON f.seq=ref.seq
+        WHERE ref.collection='runs' AND ref.key=? ORDER BY ref.seq DESC LIMIT 1 OFFSET 1""", (str(follow["id"]),)).fetchone() or (None, None)
+    if raw is None:
+        return False
+    fact = json.loads(raw)
+    if fact.get("version") != 1 or fact.get("seq") != number:
+        return False
+    for change in reversed(fact["changes"]):
+        if change.get("table") != "runs" or change.get("key") != str(follow["id"]):
+            continue
+        prior = change.get("row") or {}
+        issued, stopped_at = prior.get("issued"), prior.get("cancel_at")
+        return (prior.get("state") in ("claimed", "unknown") and type(issued) is int and issued > 0
+                and follow.get("last_issued") == issued and isinstance(stopped_at, str)
+                and follow["claimed_at"] <= stopped_at <= follow["finished_at"]
+                and all(prior.get(key) == follow.get(key) for key in
+                        ("id", "agent", "rule", "lane", "session", "resume", "created_at", "claimed_at", "rules_version")))
+    return False
+
+
 def cancelled_followup(db, row, original, card, answer, follow, members):
     session, done = original.get("session"), follow.get("finished_at")
     claimed, decided = follow.get("claimed_at"), card.get("decided_at")
@@ -112,12 +140,7 @@ def cancelled_followup(db, row, original, card, answer, follow, members):
         if ({"table": "events", "key": str(answer["id"]), "row": answer} not in answered
                 or {"table": "run_events", "key": f"{follow['id']}:{answer['id']}", "row": members[0]} not in answered):
             return False
-        finished = last_fact_changes(db, "runs", follow, "finish", done)
-        return any(change.get("table") == "runs" and change.get("key") == str(follow["id"])
-                   and isinstance(change.get("row"), dict) and change["row"].get("state") in ("claimed", "unknown")
-                   and all(change["row"].get(key) == follow.get(key) for key in
-                           ("id", "rule", "agent", "lane", "session", "resume", "created_at", "claimed_at", "rules_version"))
-                   for change in finished)
+        return bool(last_fact_changes(db, "runs", follow, "finish", done)) and confirmed_worker_stop(db, follow, session)
     except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError, sqlite3.OperationalError):
         return False
 
