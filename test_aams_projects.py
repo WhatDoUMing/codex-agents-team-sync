@@ -1,8 +1,14 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime
+import hashlib
 from pathlib import Path
 import sqlite3
 import tempfile
+from threading import Barrier
 import unittest
+from unittest.mock import patch
 
 from aams_projects import ProjectBoard, ProjectLoop
 from cas_loop_flow import Conflict
@@ -25,6 +31,7 @@ class ProjectFixture(Fixture):
         super().__init__(root)
         self.loop=ProjectLoop(root,self.request,codex_home=root/"codex")
         self.online=True
+        self.posted = []
         self.put("config",1,{"value":{"agents":{a:{"use":"codex","worker":"test-machine"} for _,a in self.roles.values()}}})
         self.board=ProjectBoard(self.database,self.loop,root)
         self.board.configure(manifest())
@@ -35,6 +42,7 @@ class ProjectFixture(Fixture):
                     "agents":[{"id":a,"use":"codex","worker":"test-machine","online":self.online} for _,a in self.roles.values()],
                     "runs":[]}
         assert (method,path)==("POST","/v1/events")
+        self.posted.append(body["id"])
         if body["id"] in [e["id"] for e in self.sent]:
             n=next(i for i,e in enumerate(self.sent,1) if e["id"]==body["id"])
             return {"event":n,"routed":[self.roles[body["type"]][0]]}
@@ -56,6 +64,19 @@ class ProjectFixture(Fixture):
              "claimed_at":"2026-11-26T10:00:00Z","finished_at":"2026-11-26T10:10:00Z",
              "session":session,"summary":"AAMS/2 "+(token or event["id"])+" "+receipt})
 
+    def record_fact(self, seq, operation, time, *rows):
+        stamp = int(datetime.fromisoformat(time.replace("Z", "+00:00")).timestamp() * 1000)
+        changes = [{"table": table, "key": str(key), "row": row} for table, key, row in rows]
+        fact = {"version": 1, "seq": seq, "type": operation, "at": stamp, "changes": changes}
+        references = {(entry["table"], entry["key"], seq) for entry in changes
+                      if entry["table"] in ("cards", "runs", "events")}
+        with closing(sqlite3.connect(self.hub)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS facts(seq INTEGER PRIMARY KEY,fact TEXT)")
+            db.execute("""CREATE TABLE IF NOT EXISTS projection_refs(collection TEXT,key TEXT,seq INTEGER,
+                        PRIMARY KEY(collection,key,seq))""")
+            db.execute("INSERT INTO facts VALUES(?,?)", (seq, json.dumps(fact)))
+            db.executemany("INSERT INTO projection_refs VALUES(?,?,?)", references)
+
 
 class ProjectTests(unittest.TestCase):
     def setUp(self):
@@ -70,6 +91,153 @@ class ProjectTests(unittest.TestCase):
 
     def dept(self):
         return self.board.view("tp")["departments"][0]
+
+    def test_cancelled_decision_releases_only_the_bound_original_blocked_receipt(self):
+        completed = ("valid", "retried", "unknown_after_stop", "stop_before_start")
+        incomplete = ("claimed", "unknown", "no_finish", "separate_session", "merged", "two_answers",
+                      "multiple_runs", "wrong_answer", "wrong_original", "closed_without_answer", "unbound_receipt",
+                      "failed_cancel", "wrong_execution_issue", "no_prior_cancel", "unreproducible_usage",
+                      "missing_opening", "missing_claim", "missing_start", "missing_stop", "partial_finish")
+        for case in (*completed, *incomplete):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as path:
+                fixture = ProjectFixture(Path(path))
+                board = fixture.board
+                issue = lambda request, version: board.issue(request, "tp", "combat", "person", "player", "fish", version, request, "evidence")
+                issue("original", 0)
+                board.tick()
+                token = fixture.sent[0]["id"]
+                sibling = next(staff for staff in board.view("tp")["departments"][0]["employees"]
+                               if staff["id"] == "reviewer")
+                opened, answered = "2026-11-26T10:10:00.000Z", "2026-11-26T10:11:00.000Z"
+                claimed, finished = "2026-11-26T10:12:00.000Z", "2026-11-26T10:13:00.000Z"
+                session = "11111111-0000-0000-0000-000000000007"
+                owner = {"agent": "player", "rule": "试玩", "lane": "", "grp": "playtest"}
+                receipt = f"AAMS/2 {token} BLOCKED | missing host | field/first.json"
+                if case == "unbound_receipt":
+                    receipt = receipt.replace(token, "unbound-token")
+                original = {**owner, "id": 1, "state": "done", "summary": receipt, "session": session,
+                            "rules_version": 1, "claimed_at": "2026-11-26T10:00:00.000Z", "finished_at": opened}
+                question = {**owner, "id": 4, "run_id": 1, "kind": "ask", "state": "open", "source": "local",
+                            "session": session, "title": "choose", "created_at": opened, "version": 1,
+                            "answer_event": None, "decided_at": None, "answer": None, "by": None, "choice": None}
+                fixture.put("runs", 1, original)
+                fixture.put("cards", 4, question)
+                if case != "missing_opening":
+                    fixture.record_fact(1, "finish", opened, ("runs", 1, original), ("cards", 4, question))
+                board.tick()
+                issue("revised", 1)
+                card = {**question, "state": "decided", "answer_event": 20, "decided_at": answered,
+                        "answer": "continue", "version": 2}
+                if case == "closed_without_answer":
+                    card.update(state="closed", answer_event=None)
+                answer = {"id": 20, "key": "card:99" if case == "wrong_answer" else "card:4", "source": "local",
+                          "type": "card.answered", "subject": "", "summary": question["title"],
+                          "routed": '["试玩"]', "received_at": answered}
+                link = {"event_id": 20, "run_id": 2}
+                queued = {**owner, "id": 2, "resume": session, "session": None, "created_at": answered,
+                          "state": "queued", "rules_version": 1, "attempts": 0, "claim": None, "issued": None,
+                          "claimed_at": None, "seen_at": None, "cancel_at": None, "finished_at": None, "link": None,
+                          "last_issued": None, "last_result": None, "last_answer": None}
+                fixture.record_fact(2, "answer", answered, ("cards", 4, card), ("events", 20, answer),
+                                    ("runs", 2, queued), ("run_events", "2:20", link))
+                if case == "retried":
+                    earlier_claim, earlier_start, retry = ("2026-11-26T10:11:10.000Z", "2026-11-26T10:11:12.000Z",
+                                                           "2026-11-26T10:11:15.000Z")
+                    attempt = {**queued, "state": "claimed", "claim": "earlier-attempt", "issued": 3,
+                               "claimed_at": earlier_claim, "seen_at": earlier_claim}
+                    fixture.record_fact(3, "claimNext", earlier_claim, ("runs", 2, attempt))
+                    fixture.record_fact(4, "started", earlier_start,
+                                        ("runs", 2, {**attempt, "session": session, "seen_at": earlier_start}))
+                    fixture.record_fact(5, "finish", retry,
+                                        ("runs", 2, {**queued, "session": session, "attempts": 1, "last_issued": 3}))
+                active = {**queued, "state": "claimed", "claim": "current-attempt", "issued": 6,
+                          "claimed_at": claimed, "seen_at": claimed}
+                if case == "retried":
+                    active.update(session=session, attempts=1)
+                if case != "missing_claim":
+                    fixture.record_fact(6, "claimNext", claimed, ("runs", 2, active))
+                start, stopped_at, seen = ("2026-11-26T10:12:05.000Z", "2026-11-26T10:12:30.000Z",
+                                          "2026-11-26T10:12:32.000Z")
+                running = {**active, "session": session, "seen_at": start}
+                if case == "separate_session":
+                    running["session"] = "different-session"
+                if case == "stop_before_start":
+                    early_stop = "2026-11-26T10:12:02.000Z"
+                    fixture.record_fact(7, "cancel", early_stop, ("runs", 2, {**active, "cancel_at": early_stop}))
+                    stopping = {**running, "cancel_at": early_stop}
+                    fixture.record_fact(8, "started", start, ("runs", 2, stopping))
+                else:
+                    if case != "missing_start":
+                        fixture.record_fact(7, "started", start, ("runs", 2, running))
+                    stopping = {**running, "cancel_at": None if case == "no_prior_cancel" else stopped_at}
+                    if case != "missing_stop":
+                        fixture.record_fact(8, "cancel", stopped_at, ("runs", 2, stopping))
+                before_finish = {**stopping, "seen_at": seen}
+                fixture.record_fact(9, "heartbeat", seen, ("runs", 2, before_finish))
+                if case == "unknown_after_stop":
+                    before_finish = {**before_finish, "state": "unknown"}
+                    fixture.record_fact(10, "tick", "2026-11-26T10:12:40.000Z", ("runs", 2, before_finish))
+                result = {"outcome": "cancelled", "summary": "已停止", "session": session}
+                if case == "failed_cancel":
+                    result = {"outcome": "failed", "error": "无法确认进程组退出", "summary": "已停止", "session": session}
+                if case == "unreproducible_usage":
+                    result["usage"] = {"inputTokens": 123}
+                result_digest = hashlib.sha256(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+                result_row = {**before_finish, "issued": None, "last_issued": 3 if case == "wrong_execution_issue" else 6,
+                              "last_result": result_digest}
+                stopped = {**result_row, "state": case if case in ("claimed", "unknown") else "cancelled",
+                           "finished_at": finished, "cancel_at": None, "summary": "已停止"}
+                terminal = {**stopped, "last_answer": "[]"}
+                ending = [("runs", 2, result_row), ("runs", 2, stopped), ("runs", 2, terminal)]
+                fixture.record_fact(11, "heartbeat" if case == "no_finish" else "finish", finished,
+                                    *(ending[2:] if case == "partial_finish" else ending))
+                for collection, key, data in (("cards", 4, card), ("events", 20, answer), ("runs", 2, terminal), ("run_events", "2:20", link)):
+                    fixture.put(collection, key, data)
+                if case == "two_answers":
+                    fixture.put("events", 21, {**answer, "id": 21, "key": "card:4:1"})
+                if case == "merged":
+                    fixture.put("run_events", "2:21", {"event_id": 21, "run_id": 2})
+                if case == "multiple_runs":
+                    fixture.put("run_events", "3:20", {"event_id": 20, "run_id": 3})
+                    fixture.put("runs", 3, {**active, "id": 3})
+                if case == "wrong_original":
+                    fixture.put("events", 1, {**fixture.sent[0], "id": 1, "key": token, "source": "local",
+                                              "routed": '["试玩"]', "detail": "{}"})
+                if case == "valid":
+                    other = ProjectBoard(fixture.database, fixture.loop, fixture.root)
+                    both_observed = Barrier(2)
+                    observe = fixture.loop.observe
+
+                    def observe_together(row):
+                        outcome = observe(row)
+                        if row["change_id"] == "original":
+                            both_observed.wait(timeout=5)
+                        return outcome
+
+                    with patch.object(fixture.loop, "observe", side_effect=observe_together):
+                        with ThreadPoolExecutor(max_workers=2) as pool:
+                            ticks = (pool.submit(board.tick), pool.submit(other.tick))
+                            for tick in ticks:
+                                tick.result(timeout=10)
+                else:
+                    board.tick()
+                department = board.view("tp")["departments"][0]
+                self.assertEqual(next(staff for staff in department["employees"] if staff["id"] == "reviewer"), sibling)
+                deliveries = {c["id"]: c["deliveries"][0] for c in department["changes"]}
+                if case in completed:
+                    old = deliveries["original"]
+                    self.assertEqual((old["state"], old["run_id"], old["decision_run_id"], old["result"], old["evidence"]),
+                                     ("blocked", 1, 2, "missing host", "field/first.json"))
+                    for _ in range(2):
+                        ProjectBoard(fixture.database, fixture.loop, fixture.root).tick()
+                    self.assertEqual([json.loads(event["detail"])["change_id"] for event in fixture.sent], ["original", "revised"])
+                    self.assertEqual(fixture.posted, [event["id"] for event in fixture.sent])
+                else:
+                    self.assertEqual(deliveries["original"]["state"], "decision")
+                    self.assertIsNone(deliveries["original"]["decision_run_id"])
+                    self.assertEqual(deliveries["revised"]["state"], "ready")
+                    self.assertEqual(len(fixture.sent), 1)
+                    self.assertEqual(fixture.posted, [token])
 
     def test_manager_scope_and_personal_change_preserve_sibling_and_mainline(self):
         self.issue("main")
